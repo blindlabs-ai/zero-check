@@ -10,17 +10,22 @@ use zero_check::{
 #[test]
 fn law_parse_all_six_zen_epyc_profiles_and_host_autodetect() {
     let profiles = parse_cpu_spec(DEFAULT_AMD_ZEN_EPYC_SPEC).expect("spec must parse cleanly");
-    assert_eq!(profiles.len(), 6, "must parse all 6 canonical AMD Zen/EPYC profiles");
+    assert_eq!(profiles.len(), 10, "must parse all 6 AMD Zen/EPYC + 4 Intel Xeon profiles");
     let expected = [
-        ("zen1_naples", 23u32, 32usize, 8usize, 512usize, 8usize, 64usize, "avx2_128x2"),
-        ("zen2_rome", 23, 32, 8, 512, 16, 64, "avx2"),
-        ("zen3_milan", 25, 32, 8, 512, 32, 64, "avx2"),
-        ("zen4_genoa", 25, 32, 8, 1024, 32, 64, "avx512_256x2"),
-        ("zen4c_bergamo", 25, 32, 8, 1024, 16, 64, "avx512_256x2"),
-        ("zen5_turin", 26, 48, 12, 1024, 32, 64, "avx512_512"),
+        ("zen1_naples", "AuthenticAMD", 23u32, 32usize, 8usize, 512usize, 8usize, 64usize, "avx2_128x2", 64usize),
+        ("zen2_rome", "AuthenticAMD", 23, 32, 8, 512, 16, 64, "avx2", 64),
+        ("zen3_milan", "AuthenticAMD", 25, 32, 8, 512, 32, 64, "avx2", 64),
+        ("zen4_genoa", "AuthenticAMD", 25, 32, 8, 1024, 32, 64, "avx512_256x2", 64),
+        ("zen4c_bergamo", "AuthenticAMD", 25, 32, 8, 1024, 16, 64, "avx512_256x2", 64),
+        ("zen5_turin", "AuthenticAMD", 26, 48, 12, 1024, 32, 64, "avx512_512", 64),
+        ("intel_skylake_sp", "GenuineIntel", 6, 32, 8, 1024, 32, 64, "avx2", 140),
+        ("intel_icelake_sp", "GenuineIntel", 6, 48, 12, 1280, 48, 64, "avx512_512", 140),
+        ("intel_sapphire_rapids", "GenuineIntel", 6, 48, 12, 2048, 60, 64, "avx512_512", 140),
+        ("intel_granite_rapids", "GenuineIntel", 6, 48, 12, 2048, 64, 64, "avx512_512", 140),
     ];
-    for (p, (name, fam, l1, ways, l2, l3, line, simd)) in profiles.iter().zip(expected) {
+    for (p, (name, vendor, fam, l1, ways, l2, l3, line, simd, pause)) in profiles.iter().zip(expected) {
         assert_eq!(p.name, name);
+        assert_eq!(p.vendor, vendor);
         assert_eq!(p.family, fam);
         assert_eq!(p.l1d_kib, l1);
         assert_eq!(p.l1d_ways, ways);
@@ -28,7 +33,12 @@ fn law_parse_all_six_zen_epyc_profiles_and_host_autodetect() {
         assert_eq!(p.l3_ccx_mib, l3);
         assert_eq!(p.line_bytes, line);
         assert_eq!(p.simd, simd);
+        assert_eq!(p.pause_cycles, pause);
     }
+    let (spr, _) = resolve_cpu_profile("intel_sapphire_rapids", None).expect("intel_sapphire_rapids");
+    assert_eq!(spr.vendor, "GenuineIntel");
+    assert_eq!(spr.l2_kib, 2048);
+    assert_eq!(spr.pause_cycles, 140);
     let host = detect_host_cpu_profile(&profiles);
     assert!(host.l1d_kib >= 16 && host.l2_kib >= 128 && host.line_bytes == 64);
     if let Ok(cpuinfo) = std::fs::read_to_string("/proc/cpuinfo") {

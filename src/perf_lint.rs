@@ -12,19 +12,18 @@ pub const DEFAULT_AMD_ZEN_EPYC_SPEC: &str = include_str!("../specs/amd_zen_epyc.
 #[cfg(miri)] fn perf_clock_us(_t0: u64) -> u64 { 0 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CpuProfile {
-    pub name: String, pub family: u32, pub models: Vec<(u32, u32)>,
+    pub name: String, pub vendor: String, pub family: u32, pub models: Vec<(u32, u32)>,
     pub l1d_kib: usize, pub l1d_ways: usize, pub l2_kib: usize,
     pub l3_ccx_mib: usize, pub l3_3dv_mib: usize, pub ccx_cores: usize,
     pub line_bytes: usize, pub simd: String, pub vec_regs: usize,
-    pub vec_bits: usize, pub native_pipe_bits: usize,
+    pub vec_bits: usize, pub native_pipe_bits: usize, pub pause_cycles: usize,
 }
 impl CpuProfile {
     #[must_use] pub fn l1d_bytes(&self) -> usize { self.l1d_kib.saturating_mul(1024) }
     #[must_use] pub fn l2_bytes(&self) -> usize { self.l2_kib.saturating_mul(1024) }
     #[must_use] pub fn l3_ccx_bytes(&self) -> usize { self.l3_ccx_mib.saturating_mul(1024 * 1024) }
-    #[must_use] pub fn matches_family_model(&self, family: u32, model: u32) -> bool {
-        self.family == family && self.models.iter().any(|&(lo, hi)| model >= lo && model <= hi)
-    }
+    #[must_use] pub fn matches_family_model(&self, family: u32, model: u32) -> bool { self.family == family && self.models.iter().any(|&(lo, hi)| model >= lo && model <= hi) }
+    #[must_use] pub fn matches_vendor_family_model(&self, vendor: &str, family: u32, model: u32) -> bool { self.vendor == vendor && self.matches_family_model(family, model) }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -140,17 +139,17 @@ fn finish_profile(name: String, kv: &BTreeMap<String, String>) -> Result<CpuProf
             .parse::<usize>()
             .map_err(|e| VerifyError::Io(format!("profile '{name}' bad '{k}': {e}")))
     };
+    let vendor = kv.get("vendor").cloned().unwrap_or_else(|| "AuthenticAMD".to_string());
+    let pause_cycles = kv.get("pause_cycles").map_or(Ok(64usize), |raw| raw.parse::<usize>().map_err(|e| VerifyError::Io(format!("profile '{name}' bad 'pause_cycles': {e}"))))?;
     let p = CpuProfile {
-        family: gu("family")? as u32, models: parse_models(kv.get("models").map_or("", String::as_str))?,
+        vendor, family: gu("family")? as u32, models: parse_models(kv.get("models").map_or("", String::as_str))?,
         l1d_kib: gu("l1d_kib")?, l1d_ways: gu("l1d_ways")?, l2_kib: gu("l2_kib")?,
         l3_ccx_mib: gu("l3_ccx_mib")?, l3_3dv_mib: gu("l3_3dv_mib")?, ccx_cores: gu("ccx_cores")?,
         line_bytes: gu("line_bytes")?,
         simd: kv.get("simd").cloned().ok_or_else(|| VerifyError::Io(format!("profile '{name}' missing 'simd'")))?,
-        vec_regs: gu("vec_regs")?, vec_bits: gu("vec_bits")?, native_pipe_bits: gu("native_pipe_bits")?, name,
+        vec_regs: gu("vec_regs")?, vec_bits: gu("vec_bits")?, native_pipe_bits: gu("native_pipe_bits")?, pause_cycles, name,
     };
-    if p.l1d_kib == 0 || p.l2_kib == 0 || p.line_bytes == 0 {
-        return Err(VerifyError::Io(format!("profile '{}' has zero cache parameter", p.name)));
-    }
+    if p.l1d_kib == 0 || p.l2_kib == 0 || p.line_bytes == 0 || p.pause_cycles == 0 { return Err(VerifyError::Io(format!("profile '{}' has zero cache parameter", p.name))); }
     Ok(p)
 }
 
@@ -180,14 +179,15 @@ fn parse_size_kib(raw: &str) -> Option<usize> {
 
 #[must_use]
 pub fn detect_host_cpu_profile(profiles: &[CpuProfile]) -> CpuProfile {
-    let (mut fam, mut model) = (None::<u32>, None::<u32>);
+    let (mut vendor, mut fam, mut model) = (None::<String>, None::<u32>, None::<u32>);
     if let Ok(info) = fs::read_to_string("/proc/cpuinfo") {
         for line in info.lines() {
             if let Some((k, v)) = line.split_once(':') {
                 let (kt, vt) = (k.trim(), v.trim());
-                if fam.is_none() && kt == "cpu family" { fam = vt.parse().ok(); }
+                if vendor.is_none() && kt == "vendor_id" { vendor = Some(vt.to_string()); }
+                else if fam.is_none() && kt == "cpu family" { fam = vt.parse().ok(); }
                 else if model.is_none() && kt == "model" { model = vt.parse().ok(); }
-                if fam.is_some() && model.is_some() { break; }
+                if vendor.is_some() && fam.is_some() && model.is_some() { break; }
             }
         }
     }
@@ -202,16 +202,15 @@ pub fn detect_host_cpu_profile(profiles: &[CpuProfile]) -> CpuProfile {
         if lvl.trim() == "1" && ty.trim() == "Data" { l1d_kib = sz; l1d_ways = ways; line_bytes = lb; }
         else if lvl.trim() == "2" { l2_kib = sz; }
     }
-    let mut best = fam
-        .zip(model)
-        .and_then(|(f, m)| profiles.iter().find(|p| p.matches_family_model(f, m)).cloned())
+    let mut best = fam.zip(model)
+        .and_then(|(f, m)| vendor.as_deref().and_then(|v| profiles.iter().find(|p| p.matches_vendor_family_model(v, f, m)).cloned()).or_else(|| profiles.iter().find(|p| p.matches_family_model(f, m)).cloned()))
         .or_else(|| l1d_kib.zip(l2_kib).and_then(|(l1, l2)| profiles.iter().find(|p| p.l1d_kib == l1 && p.l2_kib == l2).cloned()))
         .or_else(|| profiles.iter().find(|p| p.name == "zen2_rome").cloned())
         .or_else(|| profiles.first().cloned())
         .unwrap_or(CpuProfile {
-            name: "zen2_rome".to_string(), family: 23, models: vec![(113, 113)], l1d_kib: 32, l1d_ways: 8,
+            name: "zen2_rome".to_string(), vendor: "AuthenticAMD".to_string(), family: 23, models: vec![(113, 113)], l1d_kib: 32, l1d_ways: 8,
             l2_kib: 512, l3_ccx_mib: 16, l3_3dv_mib: 0, ccx_cores: 4, line_bytes: 64,
-            simd: "avx2".to_string(), vec_regs: 16, vec_bits: 256, native_pipe_bits: 256,
+            simd: "avx2".to_string(), vec_regs: 16, vec_bits: 256, native_pipe_bits: 256, pause_cycles: 64,
         });
     if let Some(v) = l1d_kib.filter(|&v| v > 0) { best.l1d_kib = v; }
     if let Some(v) = l1d_ways.filter(|&v| v > 0) { best.l1d_ways = v; }
@@ -869,7 +868,7 @@ fn analyze_sources(files: &[(String, String)], profile: &CpuProfile, all_profile
             .then_with(|| a.file.cmp(&b.file)).then_with(|| a.line.cmp(&b.line)).then_with(|| a.rule.cmp(&b.rule))
     });
     findings.dedup_by(|a, b| a.rule == b.rule && a.file == b.file && a.line == b.line && a.fn_name == b.fn_name);
-    let profile_comparison: Vec<ProfileResidencyRow> = ["zen2_rome", "zen4_genoa", "zen5_turin"]
+    let profile_comparison: Vec<ProfileResidencyRow> = ["zen2_rome", "zen4_genoa", "zen5_turin", "intel_sapphire_rapids"]
         .into_iter().filter_map(|cn| all_profiles.iter().find(|x| x.name == cn)).map(|p| ProfileResidencyRow {
             profile_name: p.name.clone(), l1d_kib: p.l1d_kib, l2_kib: p.l2_kib,
             l1d_cliffs: worksets.iter().filter(|w| w.bytes.saturating_mul(4) >= p.l1d_bytes().saturating_mul(3)).count(),
