@@ -226,13 +226,19 @@ fn knockout_perf04_and_perf05_bitloop_div_and_chain_walk() {
         }
     "#;
     let fast_hot = r#"
-        pub fn fast_kernel(src: &[u8], recip: u32) -> u32 {
+        pub fn fast_kernel(src: &[u8], enc_tbl: &[u32], idx: &[usize], recip: u32) -> u32 {
             let mut acc = 0u32;
+            let mut b0 = [0u8; 8];
             for &byte in src {
+                for k in 0..8 {
+                    b0[k] = src[k];
+                    acc = acc.wrapping_add(enc_tbl[idx[k]]);
+                }
                 let hi = (byte >> 4) as u32;
                 let lo = (byte & 15) as u32;
                 acc = acc.wrapping_add((hi.wrapping_mul(recip)) >> 12);
                 acc = acc.wrapping_add(lo / 16);
+                acc = acc.wrapping_add(b0[0] as u32);
             }
             acc
         }

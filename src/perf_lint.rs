@@ -607,10 +607,12 @@ fn mk_finding(file: &str, line: usize, fn_name: String, rule: PerfRule, severity
     PerfFinding { file: file.to_string(), line, fn_name, rule, severity, cache_bytes, impact_score, compounding_path, detail, fix }
 }
 
-fn is_serial_bit_loop(toks: &[LT], s: usize, e: usize) -> bool {
-    let sl = toks.get(s..e).unwrap_or(&[]);
-    sl.windows(3).any(|w| matches!((&w[0].k, &w[1].k, &w[2].k), (TK::Int(0, _), TK::Sym(".."), TK::Int(8, _)) | (TK::Int(0, _), TK::Sym("..="), TK::Int(7, _))))
-        || sl.windows(3).any(|w| matches!((&w[0].k, &w[1].k, &w[2].k), (TK::Id(v), TK::Sym("<"), TK::Int(8, _)) if v.contains("bit") || v == "b"))
+fn is_serial_bit_loop(toks: &[LT], s: usize, e: usize, bs: usize, be: usize) -> bool {
+    let (sl, bsl) = (toks.get(s..e).unwrap_or(&[]), toks.get(bs..be).unwrap_or(&[]));
+    let hdr = sl.windows(3).any(|w| matches!((&w[0].k, &w[1].k, &w[2].k), (TK::Int(0, _), TK::Sym(".."), TK::Int(8, _)) | (TK::Int(0, _), TK::Sym("..="), TK::Int(7, _))))
+        || sl.windows(3).any(|w| matches!((&w[0].k, &w[1].k, &w[2].k), (TK::Id(v), TK::Sym("<"), TK::Int(8, _)) if v.contains("bit") || v == "b"));
+    hdr && (bsl.iter().any(|t| matches!(t.k, TK::Sym(">>" | "<<" | ">>=" | "<<=")))
+        || bsl.windows(2).any(|w| matches!((&w[0].k, &w[1].k), (TK::Sym("|" | "^"), TK::Sym("=")))))
 }
 
 fn is_pow2_or_const_denom(toks: &[LT], rhs: usize, consts: &BTreeMap<String, (u64, usize)>) -> bool {
@@ -629,7 +631,7 @@ fn scan_fn_body(
 ) {
     let (s, e) = f.body;
     let has_prefetch = toks.get(s..e).unwrap_or(&[]).iter().any(|t| matches!(&t.k, TK::Id(w) if w.contains("prefetch")));
-    let (mut i, mut loop_depth, mut brace_loops, mut pending_loop) = (s, 0usize, Vec::<bool>::new(), false);
+    let (mut i, mut loop_depth, mut while_depth, mut brace_loops, mut pending_loop) = (s, 0usize, 0usize, Vec::<u8>::new(), 0u8);
     let (mut seen_p4, mut seen_p5, mut seen_p1) = (BTreeSet::<usize>::new(), BTreeSet::<usize>::new(), BTreeSet::<usize>::new());
     while i < e {
         let line = toks.get(i).map_or(f.line, |t| t.line);
@@ -637,41 +639,35 @@ fn scan_fn_body(
             Some(TK::Id(w)) if matches!(w.as_str(), "for" | "while" | "loop") => {
                 let mut hb = i + 1;
                 while hb < e && !matches!(toks.get(hb).map(|t| &t.k), Some(TK::Sym("{"))) { hb += 1; }
-                if !f.is_const && loop_depth >= 1 && is_serial_bit_loop(toks, i + 1, hb) && seen_p4.insert(line) {
+                let be = if hb < e { skip_pair(toks, hb, "{", "}") } else { hb };
+                if !f.is_const && loop_depth >= 1 && is_serial_bit_loop(toks, i + 1, hb, hb + 1, be.saturating_sub(1)) && seen_p4.insert(line) {
                     findings.push(mk_finding(
-                        file, line, f.full_name.clone(), PerfRule::Perf04, PerfSeverity::High, 0,
-                        loop_mult(loop_depth + 1).saturating_mul(180),
+                        file, line, f.full_name.clone(), PerfRule::Perf04, PerfSeverity::High, 0, loop_mult(loop_depth + 1).saturating_mul(180),
                         format!("{} (loop depth {} -> serial 8-bit loop)", f.full_name, loop_depth),
-                        "8-step serial inner bit loop inside outer loop".to_string(),
-                        "Replace with 4-bit nibble 16-symbol CDF (2 steps/byte) or LUT".to_string(),
+                        "8-step serial inner bit loop inside outer loop".to_string(), "Replace with 4-bit nibble 16-symbol CDF (2 steps/byte) or LUT".to_string(),
                     ));
                 }
-                pending_loop = true; i += 1;
+                pending_loop = if w == "while" { 2 } else { 1 }; i += 1;
             }
-            Some(TK::Sym("{")) => { brace_loops.push(pending_loop); if pending_loop { loop_depth += 1; pending_loop = false; } i += 1; }
-            Some(TK::Sym("}")) => { if brace_loops.pop().unwrap_or(false) { loop_depth = loop_depth.saturating_sub(1); } i += 1; }
+            Some(TK::Sym("{")) => { brace_loops.push(pending_loop); if pending_loop > 0 { loop_depth += 1; if pending_loop == 2 { while_depth += 1; } pending_loop = 0; } i += 1; }
+            Some(TK::Sym("}")) => { let k = brace_loops.pop().unwrap_or(0); if k > 0 { loop_depth = loop_depth.saturating_sub(1); if k == 2 { while_depth = while_depth.saturating_sub(1); } } i += 1; }
             Some(TK::Sym("[")) => {
                 let pe = skip_pair(toks, i, "[", "]");
                 if let Some(sc) = find_top_sym(toks, i + 1, pe.saturating_sub(1), ";") {
-                    let elem_sz = parse_ty_layout(toks, i + 1, sc, consts, structs)
-                        .or_else(|| infer_val_layout(toks, i + 1, consts, structs)).map_or(4, |x| x.0);
+                    let elem_sz = parse_ty_layout(toks, i + 1, sc, consts, structs).or_else(|| infer_val_layout(toks, i + 1, consts, structs)).map_or(4, |x| x.0);
                     if let Some(cnt) = eval_const(toks, sc + 1, pe.saturating_sub(1), consts) {
                         let bytes = elem_sz.saturating_mul(cnt as usize);
-                        if bytes >= 16_384 && seen_p1.insert(line) {
-                            worksets.push(WorksetRec { file_idx: f.file_idx, line, fn_name: f.full_name.clone(), loop_depth, bytes, elem_bytes: elem_sz, desc: format!("[{elem_sz}B; {cnt}]") });
-                        }
+                        if bytes >= 16_384 && seen_p1.insert(line) { worksets.push(WorksetRec { file_idx: f.file_idx, line, fn_name: f.full_name.clone(), loop_depth, bytes, elem_bytes: elem_sz, desc: format!("[{elem_sz}B; {cnt}]") }); }
                     }
-                } else if !f.is_const && !has_prefetch && loop_depth >= 2 && matches!(toks.get(i.saturating_sub(1)).map(|t| &t.k), Some(TK::Id(_))) {
+                } else if !f.is_const && !has_prefetch && loop_depth >= 2 && while_depth >= 1 && matches!(toks.get(i.saturating_sub(1)).map(|t| &t.k), Some(TK::Id(_))) {
                     let arr = match toks.get(i.saturating_sub(1)).map(|t| &t.k) { Some(TK::Id(n)) => n.as_str(), _ => "" };
-                    let nested = (i + 1..pe.saturating_sub(1)).any(|k| {
-                        matches!(toks.get(k).map(|t| &t.k), Some(TK::Sym("["))) && matches!(toks.get(k.saturating_sub(1)).map(|t| &t.k), Some(TK::Id(_)))
-                    });
-                    if (nested || arr.contains("prev") || arr.contains("chain") || arr.contains("next")) && seen_p5.insert(line) {
+                    let is_chain = arr.contains("prev") || arr.contains("chain") || arr.contains("next") || arr.contains("head");
+                    let has_assign = toks.get(s..i).unwrap_or(&[]).iter().rev().take_while(|t| t.line == line).any(|t| matches!(t.k, TK::Sym("=")));
+                    if is_chain && has_assign && seen_p5.insert(line) {
                         findings.push(mk_finding(
-                            file, line, f.full_name.clone(), PerfRule::Perf05, PerfSeverity::High, 0,
-                            loop_mult(loop_depth).saturating_mul(200),
-                            format!("{} (loop depth {} -> indirect/chain '{}')", f.full_name, loop_depth, arr),
-                            format!("indirect pointer-chase or chain walk on '{}' at loop depth {}", arr, loop_depth),
+                            file, line, f.full_name.clone(), PerfRule::Perf05, PerfSeverity::High, 0, loop_mult(loop_depth).saturating_mul(200),
+                            format!("{} (loop depth {} -> chain walk '{}')", f.full_name, loop_depth, arr),
+                            format!("unbounded pointer-chasing chain walk on '{}' in while loop at depth {}", arr, loop_depth),
                             "Use inline 2-slot buckets (head: Vec<[u32; 2]>), interior-match skip, or lookahead prefetcht0".to_string(),
                         ));
                     }
