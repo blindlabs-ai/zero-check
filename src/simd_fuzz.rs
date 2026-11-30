@@ -31,6 +31,81 @@ pub struct RefineReport {
         let (up, dn) = (v128 + diff, v128 - (m - diff));
         if up <= i128::from(d.hi) { v = up as i64; } else if dn >= i128::from(d.lo) { v = dn as i64; } }
     v }
+fn lane_add_x8(a: &[i64; LANES], b: &[i64; LANES], out: &mut [i64; LANES]) {
+    for l in 0..LANES { out[l] = a[l].wrapping_add(b[l]); }
+}
+fn lane_sub_x8(a: &[i64; LANES], b: &[i64; LANES], out: &mut [i64; LANES]) {
+    for l in 0..LANES { out[l] = a[l].wrapping_sub(b[l]); }
+}
+fn lane_mul_x8(a: &[i64; LANES], b: &[i64; LANES], out: &mut [i64; LANES]) {
+    for l in 0..LANES { out[l] = a[l].wrapping_mul(b[l]); }
+}
+fn lane_and_x8(a: &[i64; LANES], b: &[i64; LANES], out: &mut [i64; LANES]) {
+    for l in 0..LANES { out[l] = a[l] & b[l]; }
+}
+fn lane_or_x8(a: &[i64; LANES], b: &[i64; LANES], out: &mut [i64; LANES]) {
+    for l in 0..LANES { out[l] = a[l] | b[l]; }
+}
+fn lane_xor_x8(a: &[i64; LANES], b: &[i64; LANES], out: &mut [i64; LANES]) {
+    for l in 0..LANES { out[l] = a[l] ^ b[l]; }
+}
+fn lane_select_x8(c: &[i64; LANES], tv: &[i64; LANES], fv: &[i64; LANES], out: &mut [i64; LANES]) {
+    for l in 0..LANES { out[l] = if c[l] != 0 { tv[l] } else { fv[l] }; }
+}
+fn synth_obs_cands_x8(
+    xs: &[i64; LANES], lhs: &[i64; LANES], rhs: &[i64; LANES],
+    ox: &mut [i64; LANES], oa: &mut [i64; LANES], os: &mut [i64; LANES],
+) {
+    for l in 0..LANES {
+        let d = rhs[l].wrapping_sub(lhs[l]);
+        ox[l] = xs[l] ^ (lhs[l] ^ rhs[l]);
+        oa[l] = xs[l].wrapping_add(d);
+        os[l] = xs[l].wrapping_sub(d);
+    }
+}
+fn pick_two_distinct(xs: &[i64; LANES], m: u64) -> ([usize; 2], usize) {
+    let mut it = (0..LANES).filter(|&l| ((m >> l) & 1) != 0);
+    let Some(i0) = it.next() else { return ([0, 0], 0); };
+    match it.find(|&l| xs.get(l) != xs.get(i0)) { Some(i1) => ([i0, i1], 2), None => ([i0, 0], 1) }
+}
+fn pack_domains_x8(ds: &[Domain]) -> ([i64; LANES], [i64; LANES], [i64; LANES], [i64; LANES]) {
+    (
+        std::array::from_fn(|t| ds.get(t).map_or(0, |d| d.lo)),
+        std::array::from_fn(|t| ds.get(t).map_or(0, |d| d.hi)),
+        std::array::from_fn(|t| ds.get(t).map_or(0, |d| d.modulus)),
+        std::array::from_fn(|t| ds.get(t).map_or(0, |d| d.rem)),
+    )
+}
+fn single_diff_lane(m0: u64, m1: u64, m2: u64, m3: u64, n: usize) -> Option<usize> {
+    let m = (m0 | m1 | m2 | m3) & ((1u64 << n) - 1);
+    if m == 0 { (n > 0).then_some(0) }
+    else if (m & (m - 1)) == 0 { Some(m.trailing_zeros() as usize) }
+    else { None }
+}
+fn fault_hit_mask_x8(faults: &[u8; LANES], want_buf: &[u8; 1], out: &mut [u64; 1]) {
+    let (want, mut mask) = (want_buf[0], 0u64);
+    for l in 0..LANES { mask = if (faults[l] & want) != 0 { mask | (1u64 << l) } else { mask }; }
+    out[0] = mask;
+}
+fn build_near_steps_x8(params: &[i64; 2], out: &mut [i64; LANES]) {
+    let (mut acc, step) = (params[0], params[1]);
+    for l in 0..LANES {
+        let s = acc.wrapping_add(step);
+        let ov_hi = step >= 0 && acc > 0 && s < 0;
+        let ov_lo = step < 0 && acc < 0 && s >= 0;
+        acc = if ov_hi { i64::MAX } else if ov_lo { i64::MIN } else { s };
+        out[l] = acc;
+    }
+}
+fn inject_cands_x8(lanes: &mut [i64; LANES], src: &[i64; LANES], cnt_buf: &[u64; 1]) {
+    let cnt = cnt_buf[0];
+    for l in 0..LANES { let cur = lanes[l]; lanes[l] = if (l as u64) < cnt { src[l] } else { cur }; }
+}
+fn diff_pair_mask_x8(a: &[i64; LANES], b: &[i64; LANES], out: &mut [u64; 1]) {
+    let mut mask = 0u64;
+    for l in 0..LANES { mask = if a[l] != b[l] { mask | (1u64 << l) } else { mask }; }
+    out[0] = mask;
+}
 struct CmpObs { lhs: [i64; LANES], rhs: [i64; LANES], act: [bool; LANES] }
 struct LaneCtx { faults: [u8; LANES], fnodes: [usize; LANES] }
 impl LaneCtx {
@@ -38,7 +113,7 @@ impl LaneCtx {
     fn arith(&mut self, a: [i64; LANES], b: [i64; LANES], kind: u8, id: usize, act: [bool; LANES]) -> [i64; LANES] {
         std::array::from_fn(|l| { let (v, ov) = match kind { 0 => a[l].overflowing_add(b[l]), 1 => a[l].overflowing_sub(b[l]), _ => a[l].overflowing_mul(b[l]) }; self.mark(l, id, act[l] && ov, FAULT_OVERFLOW); v }) }
     fn div(&mut self, a: [i64; LANES], b: [i64; LANES], is_rem: bool, id: usize, act: [bool; LANES]) -> [i64; LANES] {
-        std::array::from_fn(|l| { let bad = b[l] == 0 || (a[l] == i64::MIN && b[l] == -1); self.mark(l, id, act[l] && bad, FAULT_DIV0); let sb = if bad { 1 } else { b[l] }; if is_rem { a[l] % sb } else { a[l] / sb } }) }
+        std::array::from_fn(|l| { let bad = b[l] == 0 || (a[l] == i64::MIN && b[l] == -1); self.mark(l, id, act[l] && bad, FAULT_DIV0); let sb = if bad { 1 } else { b[l] }; if is_rem { a[l].wrapping_rem(sb) } else { a[l].wrapping_div(sb) } }) }
     fn shift(&mut self, a: [i64; LANES], s: [i64; LANES], is_shl: bool, id: usize, act: [bool; LANES]) -> [i64; LANES] {
         std::array::from_fn(|l| { self.mark(l, id, act[l] && !(0..64).contains(&s[l]), FAULT_SHIFT); let sm = (s[l] as u32) & 63; if is_shl { a[l].wrapping_shl(sm) } else { a[l].wrapping_shr(sm) } }) }
     fn load(&mut self, id: usize, act: [bool; LANES], edom: Domain, s: &[AllocState; LANES], wr: &[Vec<(usize, i64)>; LANES], ix: [i64; LANES]) -> [i64; LANES] {
@@ -75,15 +150,27 @@ fn eval_lanes_x8_inner(prog: &Program, param_lanes: &[[i64; LANES]], mut obs: Op
                 [0; LANES] }
             Op::CheckGen { buf, expected } => { let (s, exp) = (&shadow[usize::from(buf)], vals[expected]); for l in 0..LANES { ctx.mark(l, id, act[l] && (!s[l].alive || exp[l] != i64::from(s[l].generation)), FAULT_UAF); } exp }
             Op::Add(a, b) => ctx.arith(vals[a], vals[b], 0, id, act), Op::Sub(a, b) => ctx.arith(vals[a], vals[b], 1, id, act), Op::Mul(a, b) => ctx.arith(vals[a], vals[b], 2, id, act),
-            Op::WrapAdd(a, b) => std::array::from_fn(|l| vals[a][l].wrapping_add(vals[b][l])), Op::WrapSub(a, b) => std::array::from_fn(|l| vals[a][l].wrapping_sub(vals[b][l])), Op::WrapMul(a, b) => std::array::from_fn(|l| vals[a][l].wrapping_mul(vals[b][l])),
+            Op::WrapAdd(a, b) => { let mut o = [0; 8]; lane_add_x8(&vals[a], &vals[b], &mut o); o }
+            Op::WrapSub(a, b) => { let mut o = [0; 8]; lane_sub_x8(&vals[a], &vals[b], &mut o); o }
+            Op::WrapMul(a, b) => { let mut o = [0; 8]; lane_mul_x8(&vals[a], &vals[b], &mut o); o }
             Op::Div(a, b) => ctx.div(vals[a], vals[b], false, id, act), Op::Rem(a, b) => ctx.div(vals[a], vals[b], true, id, act),
             Op::Shl(a, s) => ctx.shift(vals[a], [i64::from(s); LANES], true, id, act), Op::Shr(a, s) => ctx.shift(vals[a], [i64::from(s); LANES], false, id, act),
             Op::ShlVar(a, b) => ctx.shift(vals[a], vals[b], true, id, act), Op::ShrVar(a, b) => ctx.shift(vals[a], vals[b], false, id, act),
-            Op::BitAnd(a, b) => std::array::from_fn(|l| vals[a][l] & vals[b][l]), Op::BitOr(a, b) => std::array::from_fn(|l| vals[a][l] | vals[b][l]), Op::BitXor(a, b) => std::array::from_fn(|l| vals[a][l] ^ vals[b][l]),
+            Op::BitAnd(a, b) => { let mut o = [0; 8]; lane_and_x8(&vals[a], &vals[b], &mut o); o }
+            Op::BitOr(a, b) => { let mut o = [0; 8]; lane_or_x8(&vals[a], &vals[b], &mut o); o }
+            Op::BitXor(a, b) => { let mut o = [0; 8]; lane_xor_x8(&vals[a], &vals[b], &mut o); o }
+            Op::Tzcnt(a, bits) => std::array::from_fn(|l| {
+                let v = vals[a][l] as u64;
+                i64::from(if bits >= 64 { v.trailing_zeros() } else { (v | (1u64 << bits)).trailing_zeros() })
+            }),
             Op::Cmp(k, a, b) => {
                 if let Some(ref mut log) = obs { if log.len() < 32 && act.iter().any(|&f| f) { log.push(CmpObs { lhs: vals[a], rhs: vals[b], act }); } }
                 std::array::from_fn(|l| i64::from(k.eval(vals[a][l], vals[b][l]))) }
-            Op::Select { cond, t_val, f_val } => std::array::from_fn(|l| if vals[cond][l] != 0 { vals[t_val][l] } else { vals[f_val][l] }),
+            Op::Select { cond, t_val, f_val } => {
+                let mut o = [0i64; LANES];
+                lane_select_x8(&vals[cond], &vals[t_val], &vals[f_val], &mut o);
+                o
+            }
             Op::BoundsCheck { idx, limit } => { for (l, &iv) in vals[idx].iter().enumerate() { ctx.mark(l, id, act[l] && (iv < 0 || (iv as usize) >= limit), FAULT_OOB); } vals[idx] }
             Op::DynBoundsCheck(idx, len) => {
                 if let Some(ref mut log) = obs { if log.len() < 32 && act.iter().any(|&f| f) { log.push(CmpObs { lhs: vals[idx], rhs: vals[len], act }); } }
@@ -100,7 +187,7 @@ fn eval_lanes_x8_inner(prog: &Program, param_lanes: &[[i64; LANES]], mut obs: Op
     let multi = doms.len() > 1;
     doms.iter().enumerate().map(|(pi, &raw_d)| {
         let d = raw_d.canonicalize();
-        let (width, mid) = (d.width_u128(), d.lo.wrapping_add((d.width_u128() / 2) as i64));
+        let (width, mid) = (d.width_u128(), d.lo.wrapping_add((d.width_u128() >> 1) as i64));
         if tick == 0 {
             let corners = if !multi { [d.lo, d.hi, d.lo.saturating_add(1), d.hi.saturating_sub(1), 0, -1, 1, mid] }
                 else if (pi & 1) == 0 { [d.lo, d.hi, 0, -1, d.hi, d.lo, d.lo.saturating_add(1), mid] }
@@ -108,12 +195,12 @@ fn eval_lanes_x8_inner(prog: &Program, param_lanes: &[[i64; LANES]], mut obs: Op
             return std::array::from_fn(|l| snap_domain(d, corners[l])); }
         std::array::from_fn(|l| {
             let r = splitmix64(seed); if width == 0 { return d.lo; }
-            let span = width.saturating_add(1);
+            let span = width.saturating_add(1).max(1);
             let raw = match l & 3 {
-                0 => d.lo.wrapping_add((u128::from(splitmix64(seed) >> ((r & 63) as u32)) % span) as i64),
-                1 => d.hi.wrapping_sub((u128::from(splitmix64(seed) >> ((r & 63) as u32)) % span) as i64),
+                0 => d.lo.wrapping_add(u128::from(splitmix64(seed) >> ((r & 63) as u32)).wrapping_rem(span) as i64),
+                1 => d.hi.wrapping_sub(u128::from(splitmix64(seed) >> ((r & 63) as u32)).wrapping_rem(span) as i64),
                 2 => { let p = 1i64.wrapping_shl((r as u32) & 63); if (r & 64) == 0 { p } else { p.wrapping_sub(1) } }
-                _ => d.lo.wrapping_add((u128::from(r) % span) as i64), };
+                _ => d.lo.wrapping_add(u128::from(r).wrapping_rem(span) as i64), };
             snap_domain(d, raw)
         })
     }).collect() }
@@ -200,17 +287,30 @@ fn merge_domain_pair(raw_a: Domain, raw_b: Domain) -> MergeResult {
                     return MergeResult::SplitParity(out); }
             } } }
     MergeResult::None }
-fn diff_dim(a: &[Domain], b: &[Domain]) -> Option<usize> {
+fn diff_dim_wide(a: &[Domain], b: &[Domain]) -> Option<usize> {
     if a.len() != b.len() { return None; }
-    let mut found = None; for i in 0..a.len() { if a[i] != b[i] { if found.is_some() { return None; } found = Some(i); } }
-    found.or((!a.is_empty()).then_some(0)) }
+    let mut found = None;
+    for i in 0..a.len() { if a[i] != b[i] { if found.is_some() { return None; } found = Some(i); } }
+    found.or((!a.is_empty()).then_some(0))
+}
 fn coalesce_subdomains(raw: Vec<Vec<Domain>>) -> Vec<Vec<Domain>> {
     let mut boxes: Vec<Vec<Domain>> = raw.into_iter().filter_map(|b| b.into_iter().map(Domain::tighten).collect::<Option<Vec<_>>>()).collect();
     for _ in 0..256 {
         let mut changed = false;
         'outer: for i in 0..boxes.len() {
             for j in (i + 1)..boxes.len() {
-                if let Some(k) = diff_dim(&boxes[i], &boxes[j]) {
+                let d_opt = if boxes[i].len() == boxes[j].len() && boxes[i].len() <= LANES {
+                    let n = boxes[i].len();
+                    let (alo, ahi, am, ar) = pack_domains_x8(&boxes[i]);
+                    let (blo, bhi, bm, br) = pack_domains_x8(&boxes[j]);
+                    let (mut m0, mut m1, mut m2, mut m3) = ([0u64; 1], [0u64; 1], [0u64; 1], [0u64; 1]);
+                    diff_pair_mask_x8(&alo, &blo, &mut m0);
+                    diff_pair_mask_x8(&ahi, &bhi, &mut m1);
+                    diff_pair_mask_x8(&am, &bm, &mut m2);
+                    diff_pair_mask_x8(&ar, &br, &mut m3);
+                    single_diff_lane(m0[0], m1[0], m2[0], m3[0], n)
+                } else { diff_dim_wide(&boxes[i], &boxes[j]) };
+                if let Some(k) = d_opt {
                     match merge_domain_pair(boxes[i][k], boxes[j][k]) {
                         MergeResult::None => {}
                         MergeResult::Merged(d) => { boxes[i][k] = d; boxes.remove(j); changed = true; break 'outer; }
@@ -224,38 +324,63 @@ fn format_guard(safe: &[Vec<Domain>], ces: &[Counterexample], unproven_boxes: us
 fn isqrt_i64(n: i64) -> Option<i64> {
     if n < 0 { return None; }
     if n < 2 { return Some(n); }
-    let (nu, mut x) = (n as u64, 1u64 << ((64 - (n as u64).leading_zeros()).div_ceil(2)));
-    loop { let nx = (x + nu / x) >> 1; if nx >= x { return Some(x as i64); } x = nx; } }
+    let shift = 64u32.saturating_sub((n as u64).leading_zeros()).div_ceil(2).min(32);
+    let (nu, mut x) = (n as u64, 1u64 << shift);
+    for _ in 0..8 {
+        let d = x.max(1);
+        let q = nu / d;
+        let nx = (x >> 1) + (q >> 1) + (x & q & 1);
+        if nx < x { x = nx; }
+    }
+    Some(x as i64) }
 fn push_cand(out: &mut Vec<i64>, d: Domain, raw: i64) {
     if out.len() < 64 { let v = snap_domain(d, raw); if !out.contains(&v) { out.push(v); } } }
 fn harvest_feedback(cur: &[Domain], batch: &[[i64; LANES]], obs: &[CmpObs], cands: &mut [Vec<i64>]) {
-    for (pi, (&raw_d, out)) in cur.iter().zip(cands.iter_mut()).enumerate() {
+    for (pi, &raw_d) in cur.iter().enumerate() {
+        let Some(out) = cands.get_mut(pi) else { break };
+        let Some(b_pi) = batch.get(pi) else { continue };
         let d = raw_d.canonicalize(); if d.lo == d.hi || out.len() >= 64 { continue; }
         let mut tier2 = Vec::new();
         for o in obs {
-            let mut active = [0usize; 2]; let mut acnt = 0usize;
-            for l in 0..LANES {
-                if !o.act[l] { continue; }
-                if acnt == 0 || (acnt == 1 && batch[pi][l] != batch[pi][active[0]]) { active[acnt] = l; acnt += 1; if acnt == 2 { break; } } }
-            for &l in &active[..acnt] {
-                let (x, a, b) = (batch[pi][l], o.lhs[l], o.rhs[l]);
-                push_cand(out, d, x ^ (a ^ b));
-                let delta = b.wrapping_sub(a);
-                push_cand(out, d, x.wrapping_add(delta)); push_cand(out, d, x.wrapping_sub(delta));
+            let act_u8 = o.act.map(u8::from);
+            let mut amask = [0u64; 1];
+            fault_hit_mask_x8(&act_u8, &[255], &mut amask);
+            let (active, acnt) = pick_two_distinct(b_pi, amask[0]);
+            let (mut ox, mut oa, mut os) = ([0i64; LANES], [0i64; LANES], [0i64; LANES]);
+            synth_obs_cands_x8(b_pi, &o.lhs, &o.rhs, &mut ox, &mut oa, &mut os);
+            for &l in active.get(..acnt).unwrap_or(&[]) {
+                let (Some(&x), Some(&a), Some(&b)) = (b_pi.get(l), o.lhs.get(l), o.rhs.get(l)) else { continue };
+                push_cand(out, d, ox.get(l).copied().unwrap_or(0));
+                push_cand(out, d, oa.get(l).copied().unwrap_or(0));
+                push_cand(out, d, os.get(l).copied().unwrap_or(0));
                 for tgt in [b, a] { if let Some(r) = isqrt_i64(tgt) { push_cand(out, d, r); if r > 0 { push_cand(out, d, -r); } } }
                 if x != 0 {
                     if let Some(k) = a.checked_div(x).filter(|&k| k != 0 && k.checked_mul(x) == Some(a)) { push_cand(out, d, b.wrapping_div(k)); }
                     if let Some(k) = b.checked_div(x).filter(|&k| k != 0 && k.checked_mul(x) == Some(b)) { push_cand(out, d, a.wrapping_div(k)); } }
-                for nb in [b, b.saturating_sub(1), b.saturating_add(1), a, a.saturating_sub(1), a.saturating_add(1)] { push_cand(&mut tier2, d, nb); } }
+                for nb in [b, a] {
+                    push_cand(&mut tier2, d, nb);
+                    push_cand(&mut tier2, d, nb.saturating_sub(1));
+                    push_cand(&mut tier2, d, nb.saturating_add(1));
+                }
+            }
             if acnt == 2 {
-                let (l1, l2) = (active[0], active[1]);
-                let (x1, d1) = (i128::from(batch[pi][l1]), i128::from(o.lhs[l1]) - i128::from(o.rhs[l1]));
-                let (x2, d2) = (i128::from(batch[pi][l2]), i128::from(o.lhs[l2]) - i128::from(o.rhs[l2]));
+                let (Some(&l1), Some(&l2)) = (active.get(0), active.get(1)) else { continue };
+                let (Some(&bx1), Some(&lx1), Some(&rx1)) = (b_pi.get(l1), o.lhs.get(l1), o.rhs.get(l1)) else { continue };
+                let (Some(&bx2), Some(&lx2), Some(&rx2)) = (b_pi.get(l2), o.lhs.get(l2), o.rhs.get(l2)) else { continue };
+                let (x1, d1) = (i128::from(bx1), i128::from(lx1) - i128::from(rx1));
+                let (x2, d2) = (i128::from(bx2), i128::from(lx2) - i128::from(rx2));
                 if d1 != d2 {
-                    if let Some(num) = d1.checked_mul(x2 - x1) { if let Ok(rv) = i64::try_from(x1 - num / (d2 - d1)) { push_cand(out, d, rv); } } }
-                if (d1 < 0 && d2 > 0) || (d1 > 0 && d2 < 0) { push_cand(&mut tier2, d, ((x1 + x2) / 2) as i64); } } }
+                    if let Some(q) = d1.checked_mul(x2 - x1).and_then(|num| num.checked_div(d2 - d1)) {
+                        if let Ok(rv) = i64::try_from(x1 - q) { push_cand(out, d, rv); }
+                    }
+                }
+                if (d1 < 0 && d2 > 0) || (d1 > 0 && d2 < 0) { push_cand(&mut tier2, d, ((x1 + x2) >> 1) as i64); } } }
         for v in tier2 { push_cand(out, d, v); } } }
 fn shrink_better(cand: i64, best: i64) -> bool { (cand.unsigned_abs(), cand < 0) < (best.unsigned_abs(), best < 0) }
+fn pick_masked_best(cands: &[i64; LANES], mask: u64, best: i64) -> Option<usize> {
+    (0..LANES).filter(|&l| ((mask >> l) & 1) != 0 && shrink_better(cands[l], best))
+        .min_by_key(|&l| (cands[l].unsigned_abs(), cands[l] < 0))
+}
 fn shrink_counterexample(prog: &Program, cur: &[Domain], mut ce: Counterexample) -> Counterexample {
     if ce.inputs.len() != cur.len() || ce.inputs.is_empty() { return ce; }
     let want = ce.fault;
@@ -269,7 +394,12 @@ fn shrink_counterexample(prog: &Program, cur: &[Domain], mut ce: Counterexample)
             let (z, mut best) = (snap_domain(d, 0), ce.inputs[dim]);
             let anchors = [0, 1, -1, 2, -2, best.saturating_neg(), best / 2, z].map(|v| snap_domain(d, v));
             let (res, fnodes) = eval_dim(&ce.inputs, dim, anchors);
-            for l in 0..LANES { if (res.faults[l] & want) != 0 && shrink_better(anchors[l], best) { best = anchors[l]; ce.inputs[dim] = best; ce.node = fnodes[l]; ce.fault = res.faults[l]; improved = true; } }
+            let mut hm = [0u64; 1];
+            fault_hit_mask_x8(&res.faults, &[want], &mut hm);
+            if let Some(hit_a) = pick_masked_best(&anchors, hm[0], best) {
+                best = anchors[hit_a]; ce.inputs[dim] = best; ce.node = fnodes[hit_a];
+                ce.fault = res.faults[hit_a]; improved = true;
+            }
             if best != z {
                 let (mut lo, mut hi) = (z, best);
                 for _ in 0..64 {
@@ -279,9 +409,15 @@ fn shrink_counterexample(prog: &Program, cur: &[Domain], mut ce: Counterexample)
                     if (r.faults[0] & want) != 0 && shrink_better(mid, best) { best = mid; hi = mid; ce.inputs[dim] = best; ce.node = fn2[0]; ce.fault = r.faults[0]; improved = true; } else { lo = mid; } } }
             if best != z {
                 let step = if best > z { -d.modulus.max(1) } else { d.modulus.max(1) };
-                let near = std::array::from_fn(|l| snap_domain(d, best.saturating_add(step.saturating_mul((l + 1) as i64))));
+                let mut raw_near = [0i64; LANES];
+                build_near_steps_x8(&[best, step], &mut raw_near);
+                let near = raw_near.map(|v| snap_domain(d, v));
                 let (r, fn3) = eval_dim(&ce.inputs, dim, near);
-                for l in 0..LANES { if (r.faults[l] & want) != 0 && shrink_better(near[l], best) { best = near[l]; ce.inputs[dim] = best; ce.node = fn3[l]; ce.fault = r.faults[l]; improved = true; } } } }
+                fault_hit_mask_x8(&r.faults, &[want], &mut hm);
+                if let Some(hit_n) = pick_masked_best(&near, hm[0], best) {
+                    best = near[hit_n]; ce.inputs[dim] = best; ce.node = fn3[hit_n];
+                    ce.fault = r.faults[hit_n]; improved = true;
+                } } }
         if !improved { break; } }
     ce }
 fn probe_box(prog: &Program, cur: &[Domain], rounds: usize, seed: &mut u64, ticks: &mut usize, evals: &mut usize, ces: &mut Vec<Counterexample>) -> bool {
@@ -291,11 +427,26 @@ fn probe_box(prog: &Program, cur: &[Domain], rounds: usize, seed: &mut u64, tick
         if t > 0 {
             let cap = if cur.len() == 1 { 6 } else { 4 };
             for (pi, lanes) in batch.iter_mut().enumerate() {
-                let mut used = 0usize;
-                while used < cap && cpos[pi] < cands[pi].len() { lanes[used] = cands[pi][cpos[pi]]; cpos[pi] += 1; used += 1; } } }
+                let Some(cand_pi) = cands.get(pi) else { continue };
+                let cp = cpos.get(pi).copied().unwrap_or(0);
+                let avail = cand_pi.len().saturating_sub(cp).min(cap);
+                if avail == 0 { continue; }
+                let mut tmp = [0i64; LANES];
+                let end = cp.saturating_add(avail);
+                let Some(src) = cand_pi.get(cp..end) else { continue };
+                for (j, &v) in src.iter().enumerate() {
+                    if let Some(slot) = tmp.get_mut(j) { *slot = v; }
+                }
+                inject_cands_x8(lanes, &tmp, &[avail as u64]);
+                if let Some(slot) = cpos.get_mut(pi) { *slot = end; }
+            }
+        }
         obs.clear(); let (res, fnodes) = eval_lanes_x8_inner(prog, &batch, Some(&mut obs)); *ticks += 1; *evals += LANES;
         if let Some(lane) = res.faults.iter().position(|&f| f != FAULT_NONE) {
-            let raw_ce = Counterexample { inputs: batch.iter().map(|lanes| lanes[lane]).collect(), node: fnodes[lane], fault: res.faults[lane] };
+            let inputs = batch.iter().map(|lanes| lanes.get(lane).copied().unwrap_or(0)).collect();
+            let node = fnodes.get(lane).copied().unwrap_or(usize::MAX);
+            let fault = res.faults.get(lane).copied().unwrap_or(FAULT_NONE);
+            let raw_ce = Counterexample { inputs, node, fault };
             let ce = shrink_counterexample(prog, cur, raw_ce);
             if !ces.contains(&ce) { ces.push(ce); }
             return true; }

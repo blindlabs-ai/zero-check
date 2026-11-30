@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use crate::abstract_eval::{ArchProfile, CmpKind, Domain, IrOp, Op, Program, VerifyError};
+use crate::common::{is_ident_continue, is_ident_start, lookup_scalar_meta, strip_int_radix, ScalarMeta, SCALAR_METAS};
 use crate::simd_fuzz::{fault_name, refine_and_fuzz, sample_counterexample, Counterexample, RefineConfig};
 use crate::{verify_program, ProgramReport};
 pub const MAX_SYM_SLICE_LEN: usize = 65_536;
@@ -15,36 +16,70 @@ impl RustFeOptions { #[must_use] pub const fn external_audit() -> Self { Self { 
 pub struct ParsedRustUnit { pub programs: Vec<Program>, pub skipped_non_kernel_fns: Vec<String> }
 #[derive(Clone, Debug)]
 pub struct RustFnFailure { pub fn_name: String, pub error: VerifyError, pub poc_test: Option<String>, pub entrypoint_trace: Option<Vec<String>> }
+#[must_use]
+pub fn prescribe_register_spill(
+    profile: ArchProfile, peak_gprs: usize, max_gprs: usize, peak_vecs: usize, max_vecs: usize,
+) -> String {
+    let (pipe, vnm) = match profile {
+        ArchProfile::X86_64Avx2 => (256usize, "YMMs"), ArchProfile::Aarch64Neon => (128usize, "V-regs"),
+    };
+    let opt = crate::perf_lint::optimal_lanes_for_elem_bytes(pipe, 4);
+    let narrow = (opt / 2).max(1);
+    format!(
+        "register spill ({peak_gprs}/{max_gprs} GPRs, {peak_vecs}/{max_vecs} {vnm}): \
+         narrow loop lanes by 2x ({opt} -> {narrow}) via optimal_lanes_for_elem_bytes \
+         or split accumulator pass to <= {max_gprs} GPRs / <= {max_vecs} {vnm}"
+    )
+}
+impl RustFnFailure {
+    #[must_use]
+    pub fn spill_prescription(&self) -> Option<String> {
+        match self.error {
+            VerifyError::RegisterSpill { profile, peak_gprs, max_gprs, peak_vecs, max_vecs } =>
+                Some(prescribe_register_spill(profile, peak_gprs, max_gprs, peak_vecs, max_vecs)),
+            _ => None,
+        }
+    }
+}
 #[derive(Clone, Debug)]
 pub struct RustProofReport { pub file: String, pub proven: Vec<(String, ProgramReport)>, pub failed: Vec<RustFnFailure>, pub suppressed_guarded: Vec<crate::callgraph::SuppressedHelper>, pub skipped_non_kernel_fns: Vec<String> }
 impl RustProofReport { #[must_use] pub fn is_clean(&self) -> bool { self.failed.is_empty() } }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ScalarTy { Bool, U8, U16, U32, U64, Usize, I8, I16, I32, I64, Isize }
+pub(crate) enum ScalarTy { Bool, U8, U16, U32, U64, Usize, I8, I16, I32, I64, Isize, Flt }
 impl ScalarTy {
-    fn from_name(s: &str) -> Option<Self> {
-        Some(match s {
-            "bool" => Self::Bool, "u8" => Self::U8, "u16" => Self::U16, "u32" => Self::U32, "u64" => Self::U64, "usize" => Self::Usize,
-            "i8" => Self::I8, "i16" => Self::I16, "i32" => Self::I32, "i64" => Self::I64, "isize" => Self::Isize, _ => return None,
-        }) }
-    const fn as_str(self) -> &'static str { match self { Self::Bool => "bool", Self::U8 => "u8", Self::U16 => "u16", Self::U32 => "u32", Self::U64 => "u64", Self::Usize => "usize", Self::I8 => "i8", Self::I16 => "i16", Self::I32 => "i32", Self::I64 => "i64", Self::Isize => "isize" } }
-    const fn is_unsigned(self) -> bool { matches!(self, Self::U8 | Self::U16 | Self::U32 | Self::U64 | Self::Usize) }
-    const fn is_narrow(self) -> bool { matches!(self, Self::U8 | Self::U16 | Self::U32 | Self::I8 | Self::I16 | Self::I32) }
-    const fn bits(self) -> usize { match self { Self::Bool => 1, Self::U8 | Self::I8 => 8, Self::U16 | Self::I16 => 16, Self::U32 | Self::I32 => 32, _ => 64 } }
-    const fn bounds(self) -> (i64, i64) {
-        match self { Self::Bool => (0, 1), Self::U8 => (0, 255), Self::U16 => (0, 65_535), Self::U32 => (0, 4_294_967_295), Self::U64 | Self::Usize => (0, i64::MAX), Self::I8 => (-128, 127), Self::I16 => (-32_768, 32_767), Self::I32 => (-2_147_483_648, 2_147_483_647), Self::I64 | Self::Isize => (i64::MIN, i64::MAX) }
+    const ALL: [Self; 11] = [Self::Bool, Self::U8, Self::U16, Self::U32, Self::U64, Self::Usize,
+        Self::I8, Self::I16, Self::I32, Self::I64, Self::Isize];
+    const fn meta(self) -> ScalarMeta {
+        match self {
+            Self::Flt => ScalarMeta { name: "f64", bytes: 8, bits: 64, unsigned: false, lo: -1_048_576, hi: 1_048_576 },
+            other => SCALAR_METAS[other as usize],
+        }
     }
+    fn from_name(s: &str) -> Option<Self> {
+        let t = lookup_scalar_meta(s)?; Self::ALL.into_iter().find(|&ty| ty.as_str() == t.name) }
+    const fn as_str(self) -> &'static str { self.meta().name }
+    const fn is_float(self) -> bool { matches!(self, Self::Flt) }
+    const fn is_unsigned(self) -> bool { let m = self.meta(); m.unsigned && m.bits > 1 }
+    const fn is_narrow(self) -> bool { let b = self.meta().bits; b > 1 && b < 64 }
+    const fn bits(self) -> usize { self.meta().bits as usize }
+    const fn bounds(self) -> (i64, i64) { let m = self.meta(); (m.lo, m.hi) }
     fn domain(self) -> Domain { let (lo, hi) = self.bounds(); Domain::range(lo, hi) }
-    const fn fits_in(self, dst: Self) -> bool { let (sl, sh) = self.bounds(); let (dl, dh) = dst.bounds(); sl >= dl && sh <= dh }
-    fn assoc_const(self, name: &str) -> Option<i64> { match name { "BITS" => Some(self.bits() as i64), "MIN" => Some(self.bounds().0), "MAX" if !matches!(self, Self::U64 | Self::Usize) => Some(self.bounds().1), _ => None } } }
+    const fn fits_in(self, d: Self) -> bool { let ((a, b), (c, e)) = (self.bounds(), d.bounds()); a >= c && b <= e }
+    fn assoc_const(self, name: &str) -> Option<i64> {
+        match name {
+            "BITS" if !self.is_float() => Some(self.bits() as i64), "MIN" if !self.is_float() => Some(self.bounds().0),
+            "MAX" if !matches!(self, Self::U64 | Self::Usize | Self::Flt) => Some(self.bounds().1), _ => None,
+        } } }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Tok { Ident(String), Int(i64, Option<ScalarTy>), Str(usize, bool), Doc(String), Sym(&'static str) }
 fn is_intrinsic(name: &str) -> bool { matches!(name, "zero_alloc" | "zero_free" | "zero_check_gen" | "zero_uninit_read" | "zero_uninit_write") }
 fn parse_int_tok(raw: &str) -> Option<(i64, Option<ScalarTy>)> {
     let clean: String = raw.chars().filter(|&c| c != '_').collect();
-    let (radix, body) = [("0x", 16), ("0X", 16), ("0b", 2), ("0B", 2), ("0o", 8), ("0O", 8)]
-        .into_iter().find_map(|(p, r)| clean.strip_prefix(p).map(|b| (r, b))).unwrap_or((10, clean.as_str()));
-    let end = body.find(|c: char| !c.is_digit(radix)).unwrap_or(body.len()); if end == 0 { return None; }
-    let suf = &body[end..]; let ty = if suf.is_empty() { None } else { Some(ScalarTy::from_name(suf)?) };
+    let (radix, body) = strip_int_radix(&clean);
+    let end = body.find(|c: char| !c.is_digit(radix)).unwrap_or(body.len());
+    if end == 0 { return None; }
+    let suf = &body[end..];
+    let ty = if suf.is_empty() { None } else { Some(ScalarTy::from_name(suf)?) };
     Some((i64::from_str_radix(&body[..end], radix).ok()?, ty)) }
 fn parse_byte_lit(b: &[u8], i: &mut usize) -> Option<Tok> {
     if *i + 2 >= b.len() || *b.get(*i)? != b'b' || *b.get(*i + 1)? != b'\'' { return None; }
@@ -105,14 +140,17 @@ pub(crate) fn tokenize_rust(src: &str) -> Vec<Tok> {
                 let ascii = b.get(i + 1).is_some_and(|&c| c < 0x80); i += 3; out.push(Tok::Sym(if ascii { "@c" } else { "@" }));
             } else if b.get(i + 1).is_some_and(|&c| c >= 0x80) && b.get(i + 1..n.min(i + 6)).is_some_and(|s| s.contains(&b'\'')) {
                 skip_quoted(b, &mut i, b'\''); out.push(Tok::Sym("@"));
-            } else { i += 1; while i < n && b.get(i).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_') { i += 1; } }
-        } else if c0.is_ascii_alphabetic() || c0 == b'_' {
-            let s = i; while i < n && b.get(i).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_') { i += 1; }
+            } else {
+                i += 1; while i < n && b.get(i).copied().is_some_and(is_ident_continue) { i += 1; }
+            }
+        } else if is_ident_start(c0) {
+            let s = i; while i < n && b.get(i).copied().is_some_and(is_ident_continue) { i += 1; }
             out.push(Tok::Ident(src[s..i].to_string()));
         } else if c0.is_ascii_digit() {
-            let s = i; while i < n && b.get(i).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_') { i += 1; }
+            let s = i; while i < n && b.get(i).copied().is_some_and(is_ident_continue) { i += 1; }
             if b.get(i) == Some(&b'.') && b.get(i + 1).is_some_and(u8::is_ascii_digit) {
-                i += 1; while i < n && b.get(i).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_') { i += 1; } out.push(Tok::Sym("@"));
+                i += 1; while i < n && b.get(i).copied().is_some_and(is_ident_continue) { i += 1; }
+                out.push(Tok::Sym("@f"));
             } else { out.push(parse_int_tok(&src[s..i]).map_or(Tok::Sym("@"), |(v, ty)| Tok::Int(v, ty))); }
         } else if let Some(&s) = MULTI.iter().find(|&&m| rest.starts_with(m.as_bytes())) { out.push(Tok::Sym(s)); i += s.len(); }
         else { out.push(Tok::Sym(SINGLE.iter().copied().find(|s| s.as_bytes().first() == Some(&c0)).unwrap_or("@"))); i += 1; } }
@@ -134,7 +172,10 @@ fn collect_domain_spec(spec: &str, named: &mut BTreeMap<String, Domain>) -> Opti
     for part in spec.trim().trim_start_matches('(').trim_end_matches(')').trim().split(',').map(str::trim).filter(|p| !p.is_empty()) {
         if let Some((k, v)) = part.split_once(':').or_else(|| part.split_once('=')) {
             let key = k.trim();
-            if !key.is_empty() && key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') && !key.as_bytes().first().is_some_and(u8::is_ascii_digit) { if let Some(d) = parse_domain_rhs(v) { named.insert(key.to_string(), d); continue; } } }
+            if key.as_bytes().first().copied().is_some_and(is_ident_start) && key.bytes().all(is_ident_continue) {
+                if let Some(d) = parse_domain_rhs(v) { named.insert(key.to_string(), d); continue; }
+            }
+        }
         if let Some(d) = parse_domain_rhs(part) { anon = Some(d); } }
     anon }
 fn parse_pair_region(s: &str) -> Option<(u16, usize)> {
@@ -205,7 +246,7 @@ impl<'a> Cursor<'a> {
         else if name == "zero_region" { (None, false, parse_pair_region(&text), is_test) } else { (None, false, None, is_test) } } }
 pub(crate) struct FnItem { pub(crate) name: String, pub(crate) short_name: String, sig_pos: usize, pub(crate) body: (usize, usize), meta: FnMeta, pub(crate) self_ty: Option<String>, pub(crate) is_test: bool, is_async: bool, is_unsafe: bool, pub(crate) vis: u8, in_generic_impl: bool, pub(crate) in_mod: bool }
 #[derive(Clone, Copy, Debug)]
-enum FieldTy { Scalar(ScalarTy), Slice(ScalarTy, bool), Str, Opaque }
+enum FieldTy { Scalar(ScalarTy), Slice(ScalarTy, bool), Array(ScalarTy, usize), Str, Opaque }
 struct StructDef { fields: Vec<(String, FieldTy)> }
 struct EnumDef { variants: BTreeMap<String, i64>, max_disc: i64 }
 #[derive(Default)]
@@ -253,12 +294,22 @@ fn scan_const_item(c: &mut Cursor<'_>, idx: &mut FileIndex, prefix: Option<&str>
     while let Some(t) = c.next() { match t { Tok::Sym(";") => break, Tok::Sym("{") => { c.pos -= 1; c.skip_balanced("{", "}"); } Tok::Sym("[") => { c.pos -= 1; c.skip_balanced("[", "]"); } _ => {} } } }
 fn classify_field_ty(sl: &[Tok], idx: &FileIndex) -> FieldTy {
     match sl {
-        [Tok::Ident(s)] => idx.resolve_scalar(s).map_or_else(|| if s == "String" { FieldTy::Str } else { FieldTy::Opaque }, FieldTy::Scalar),
+        [Tok::Ident(s)] => idx.resolve_scalar(s).map_or_else(
+            || if s == "String" { FieldTy::Str } else { FieldTy::Opaque }, FieldTy::Scalar),
         [Tok::Sym("&"), Tok::Ident(s)] if s == "str" || s == "String" => FieldTy::Str,
         [Tok::Sym("&"), Tok::Ident(m), Tok::Ident(s)] if m == "mut" && s == "str" => FieldTy::Str,
-        [Tok::Sym("&"), Tok::Sym("["), Tok::Ident(e), Tok::Sym("]")] => idx.resolve_scalar(e).map_or(FieldTy::Opaque, |t| FieldTy::Slice(t, false)),
-        [Tok::Sym("&"), Tok::Ident(m), Tok::Sym("["), Tok::Ident(e), Tok::Sym("]")] if m == "mut" => idx.resolve_scalar(e).map_or(FieldTy::Opaque, |t| FieldTy::Slice(t, true)),
-        _ => FieldTy::Opaque, } }
+        [Tok::Sym("&"), Tok::Sym("["), Tok::Ident(e), Tok::Sym("]")] =>
+            idx.resolve_scalar(e).map_or(FieldTy::Opaque, |t| FieldTy::Slice(t, false)),
+        [Tok::Sym("&"), Tok::Ident(m), Tok::Sym("["), Tok::Ident(e), Tok::Sym("]")] if m == "mut" =>
+            idx.resolve_scalar(e).map_or(FieldTy::Opaque, |t| FieldTy::Slice(t, true)),
+        [Tok::Sym("["), Tok::Ident(e), Tok::Sym(";"), rest @ .., Tok::Sym("]")] =>
+            idx.resolve_scalar(e).and_then(|t| {
+                let mut ac = Cursor { toks: rest, pos: 0 }; let (len, _) = idx.eval_const_expr(&mut ac, None)?;
+                (ac.pos == rest.len() && len > 0 && len <= MAX_SYM_SLICE_LEN as i64)
+                    .then_some(FieldTy::Array(t, len as usize))
+            }).unwrap_or(FieldTy::Opaque),
+        _ => FieldTy::Opaque,
+    } }
 fn scan_aggregate_item(c: &mut Cursor<'_>, idx: &mut FileIndex, is_enum: bool) {
     let Some(name) = c.expect_ident() else { return; };
     if matches!(c.peek(), Some(Tok::Sym("<"))) { c.skip_angles(); }
@@ -288,7 +339,7 @@ fn scan_aggregate_item(c: &mut Cursor<'_>, idx: &mut FileIndex, is_enum: bool) {
             let fty = classify_field_ty(c.toks.get(ts..c.pos).unwrap_or(&[]), idx); fields.push((fname, fty)); let _ = c.eat_sym(","); }
         if !ok { c.skip_rest_of_braces(); return; }
         let has_known = fields.iter().any(|(_, t)| !matches!(t, FieldTy::Opaque));
-        if has_known && fields.len() <= 16 { idx.structs.insert(name, StructDef { fields }); } } }
+        if has_known && fields.len() <= 32 { idx.structs.insert(name, StructDef { fields }); } } }
 fn scan_fn_decl(c: &mut Cursor<'_>, idx: &mut FileIndex, self_ty: Option<String>, meta: FnMeta, (is_test, is_async, is_unsafe, vis, in_generic_impl, in_mod): (bool, bool, bool, u8, bool, bool)) {
     let raw = c.expect_ident().unwrap_or_else(|| "<anon>".to_string()); let (sig_pos, name) = (c.pos, self_ty.as_ref().map_or_else(|| raw.clone(), |t| format!("{t}::{raw}")));
     c.skip_until("{", ";", false);
@@ -340,7 +391,7 @@ pub(crate) fn scan_file(toks: &[Tok]) -> FileIndex { let (mut c, mut idx) = (Cur
 #[derive(Clone, Copy, Debug)]
 struct BufBind {
     id: u8, base_const: usize, base_node: Option<usize>, len_const: usize, len_node: Option<usize>,
-    root_len: Option<usize>, mutable: bool, elem_ty: ScalarTy, is_str: bool, }
+    root_len: Option<usize>, mutable: bool, resizable: bool, elem_ty: ScalarTy, is_str: bool, }
 #[derive(Clone, Debug)]
 enum Val { Scalar(usize, Option<ScalarTy>), Opt { is_some: usize, payload: Box<Val> }, Tuple(Vec<Val>), Struct(String, Vec<(String, Val)>), Buf(BufBind), Opaque }
 type TypedVal = (usize, Option<ScalarTy>);
@@ -364,21 +415,25 @@ struct Utf8State {
     starts_preds: BTreeMap<usize, (BufFrame, i64)>, ends_preds: BTreeMap<usize, (BufFrame, i64)>,
     ascii_byte_preds: BTreeMap<usize, (BufFrame, usize)>, byte_loads: BTreeMap<usize, (BufFrame, usize)>, }
 fn scalar_id(v: &Val) -> Option<(usize, Option<ScalarTy>)> { if let &Val::Scalar(id, ty) = v { Some((id, ty)) } else { None } }
-fn bin_prec(sym: &str) -> Option<u8> {
-    match sym { "||" => Some(1), "&&" => Some(2), "==" | "!=" | "<" | "<=" | ">" | ">=" => Some(3), "|" => Some(4), "^" => Some(5), "&" => Some(6), "<<" | ">>" => Some(7), "+" | "-" => Some(8), "*" | "/" | "%" => Some(9), _ => None } }
+fn bin_prec(sym: &str) -> Option<u8> { crate::common::rust_bin_prec(sym) }
+#[derive(Clone, Debug)]
+enum SummaryRet { Unit, Scalar(ScalarTy, Option<Domain>), Opt(Option<ScalarTy>, Option<Domain>), Struct(String) }
+#[derive(Clone, Debug)]
+struct FnSummary { param_domains: Vec<Option<Domain>>, mut_params: u64, ret: SummaryRet, is_method: bool }
+type FnSummaries = BTreeMap<String, Option<FnSummary>>;
+fn is_assign_op(s: &str) -> bool { matches!(s, "="|"+="|"-="|"*="|"/="|"%="|"&="|"|="|"^="|"<<="|">>=") }
 struct LowerCtx<'a> {
-    prog: Program, poc_params: Vec<PocParam>, vars: BTreeMap<String, Val>, mut_refs: BTreeSet<String>, stores: Vec<usize>, cur_guard: Option<(usize, bool)>,
-    early_rets: Vec<(usize, Val)>, file: &'a FileIndex, toks: &'a [Tok], depth: u8, ast_depth: u16, loop_depth: u8, in_loop: bool, inlined_fns: &'a mut BTreeSet<String>,
-    next_region: u16, self_ty: Option<String>, no_struct_lit: bool, returns_opt: bool, is_async: bool, has_opaque: bool, utf8: Utf8State, }
+    prog: Program, poc_params: Vec<PocParam>, vars: BTreeMap<String, Val>, type_bounds: BTreeMap<String, String>, mut_refs: BTreeSet<String>, stores: Vec<usize>, cur_guard: Option<(usize, bool)>,
+    early_rets: Vec<(usize, Val)>, file: &'a FileIndex, toks: &'a [Tok], summaries: &'a FnSummaries,
+    depth: u8, ast_depth: u16, loop_depth: u8, in_loop: bool, inlined_fns: &'a mut BTreeSet<String>,
+    next_region: u16, self_ty: Option<String>, no_struct_lit: bool, returns_opt: bool, is_async: bool, mono_mode: bool, has_opaque: bool, utf8: Utf8State, }
 impl<'a> LowerCtx<'a> {
     fn with_ast_depth<T>(&mut self, f: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
         if self.ast_depth >= MAX_AST_DEPTH { return None; }
         self.ast_depth += 1; let r = f(self); self.ast_depth -= 1; r }
     fn push_g(&mut self, op: IrOp) -> usize { self.prog.push_guarded(op, self.cur_guard) }
-    fn mk_bool(&mut self, c: usize, pol: bool) -> usize { if pol { c } else { let z = self.prog.push(Op::Const(0)); self.prog.push(Op::Cmp(CmpKind::Eq, c, z)) } }
-    fn and_guard(&mut self, old: Option<(usize, bool)>, add: (usize, bool)) -> Option<(usize, bool)> {
-        let Some((g0, p0)) = old else { return Some(add); }; let (b0, b1, z) = (self.mk_bool(g0, p0), self.mk_bool(add.0, add.1), self.prog.push(Op::Const(0)));
-        Some((self.prog.push(Op::Select { cond: b0, t_val: b1, f_val: z }), true)) }
+    fn mk_bool(&mut self, c: usize, pol: bool) -> usize { crate::common::prog_mk_bool(&mut self.prog, c, pol) }
+    fn and_guard(&mut self, old: Option<(usize, bool)>, add: (usize, bool)) -> Option<(usize, bool)> { crate::common::prog_and_guard(&mut self.prog, old, add) }
     fn alloc_region(&mut self) -> u16 { let r = self.next_region; self.next_region = self.next_region.saturating_add(1); r }
     fn resolve_ty<'b>(&'b self, raw: &'b str) -> &'b str { if raw == "Self" { self.self_ty.as_deref().unwrap_or(raw) } else { raw } }
     fn const_of(&self, id: usize) -> Option<i64> { if let Some(&Op::Const(v)) = self.prog.nodes.get(id) { Some(v) } else { None } }
@@ -421,9 +476,7 @@ impl<'a> LowerCtx<'a> {
             Val::Scalar(id, _) => out.push(*id), Val::Opt { is_some, payload } => { out.push(*is_some); Self::flatten_val(payload, out); }
             Val::Tuple(xs) => for x in xs { Self::flatten_val(x, out); }, Val::Struct(_, fs) => for (_, x) in fs { Self::flatten_val(x, out); }, Val::Buf(_) | Val::Opaque => {} } }
     fn emit_range_check(&mut self, val: usize, ty: ScalarTy) {
-        if !ty.is_narrow() { return; }
-        let (lo, hi) = ty.bounds(); if !ty.is_unsigned() { let lok = self.prog.push(Op::Const(lo)); let ge = self.push_g(Op::Cmp(CmpKind::Ge, val, lok)); self.push_g(Op::PanicIfZero(ge, 4)); }
-        let hik = self.prog.push(Op::Const(hi)); let le = self.push_g(Op::Cmp(CmpKind::Le, val, hik)); self.push_g(Op::PanicIfZero(le, 4)); }
+        if ty.is_narrow() { let (lo, hi) = ty.bounds(); crate::common::emit_int_bounds_check(&mut self.prog, self.cur_guard, val, ty.is_unsigned(), lo, hi); } }
     fn emit_nonneg_check(&mut self, val: usize, ty: Option<ScalarTy>) {
         if ty.is_some_and(|t| t.is_unsigned() || t == ScalarTy::Bool) { return; }
         let z = self.prog.push(Op::Const(0)); let ge = self.push_g(Op::Cmp(CmpKind::Ge, val, z)); self.push_g(Op::PanicIfZero(ge, 2)); }
@@ -511,7 +564,7 @@ impl<'a> LowerCtx<'a> {
                     (None, bc, _) => { let k = self.prog.push(Op::Const(bc as i64)); Some(self.push_g(Op::Add(k, a_id))) } };
                 (0, bn, bb.len_const, Some(self.push_g(Op::Sub(b_id, a_id)))) }
         }; self.cur_guard = old_g;
-        Some((ok_opt, BufBind { id: bb.id, base_const: sub_bc, base_node: sub_bn, len_const: sub_lc, len_node: sub_ln, root_len: bb.root_len.or(bb.len_node), mutable, elem_ty: bb.elem_ty, is_str: bb.is_str })) }
+        Some((ok_opt, BufBind { id: bb.id, base_const: sub_bc, base_node: sub_bn, len_const: sub_lc, len_node: sub_ln, root_len: bb.root_len.or(bb.len_node), mutable, resizable: false, elem_ty: bb.elem_ty, is_str: bb.is_str })) }
     fn apply_binop(&mut self, op: &str, l: usize, lt: Option<ScalarTy>, r: usize, rt: Option<ScalarTy>) -> Option<Val> {
         let ty = lt.or(rt);
         match op {
@@ -520,9 +573,13 @@ impl<'a> LowerCtx<'a> {
                 Some(Val::Scalar(self.push_g(Op::Cmp(k, l, r)), Some(ScalarTy::Bool))) }
             "|" | "^" | "&" => Some(Val::Scalar(self.push_g(match op { "|" => Op::BitOr(l, r), "^" => Op::BitXor(l, r), _ => Op::BitAnd(l, r) }), ty)),
             "+" | "*" => {
+                if ty.is_some_and(ScalarTy::is_float) {
+                    return Some(Val::Scalar(self.push_g(if op == "+" { Op::WrapAdd(l, r) } else { Op::WrapMul(l, r) }), ty));
+                }
                 let res = self.push_g(if op == "+" { Op::Add(l, r) } else { Op::Mul(l, r) });
                 if let Some(t) = ty.filter(|t| t.is_narrow()) { self.emit_range_check(res, t); } Some(Val::Scalar(res, ty)) }
             "-" => {
+                if ty.is_some_and(ScalarTy::is_float) { return Some(Val::Scalar(self.push_g(Op::WrapSub(l, r)), ty)); }
                 if matches!(ty, Some(ScalarTy::U64 | ScalarTy::Usize)) && self.const_of(r) == Some(1) {
                     match self.prog.nodes.get(l).copied() {
                         Some(Op::Shl(a, s)) if self.const_of(a) == Some(1) && s < 64 => { let mx = self.prog.push(Op::Const(i64::MAX)); return Some(Val::Scalar(self.push_g(Op::Shr(mx, 63 - s)), ty)); }
@@ -532,6 +589,7 @@ impl<'a> LowerCtx<'a> {
                 let res = self.push_g(Op::Sub(l, r));
                 if let Some(t) = ty.filter(|t| t.is_narrow() && !t.is_unsigned()) { self.emit_range_check(res, t); } Some(Val::Scalar(res, ty)) }
             "/" | "%" => {
+                if ty.is_some_and(ScalarTy::is_float) { return Some(Val::Scalar(self.push_g(Op::WrapAdd(l, r)), ty)); }
                 let res = self.push_g(if op == "/" { Op::Div(l, r) } else { Op::Rem(l, r) });
                 if op == "/" { if let Some(t) = ty.filter(|t| t.is_narrow() && !t.is_unsigned()) { self.emit_range_check(res, t); } } Some(Val::Scalar(res, ty)) }
             "<<" | ">>" => {
@@ -558,13 +616,13 @@ impl<'a> LowerCtx<'a> {
     fn parse_cast(&mut self, c: &mut Cursor<'_>) -> Option<Val> {
         let mut val = self.parse_unary(c)?;
         while c.eat_ident("as") {
-            let ((v, src_ty), dst) = (scalar_id(&val)?, self.file.resolve_scalar(&c.expect_ident()?)?);
+            let ((v, src_ty), dst) = (scalar_id(&val)?, resolve_param_scalar(self, &c.expect_ident()?)?);
             let nv = match dst {
                 ScalarTy::U8 | ScalarTy::U16 | ScalarTy::U32 => { let m = self.prog.push(Op::Const(dst.bounds().1)); self.push_g(Op::BitAnd(v, m)) }
                 ScalarTy::U64 => v,
                 ScalarTy::Usize => if src_ty.is_some_and(|t| t.is_unsigned() || t == ScalarTy::Bool) { v } else { self.push_g(Op::BoundsCheck { idx: v, limit: (i64::MAX as usize).saturating_add(1) }) },
                 ScalarTy::I8 | ScalarTy::I16 | ScalarTy::I32 => if src_ty.is_some_and(|st| st.fits_in(dst)) { v } else { let s = (64 - dst.bits()) as u8; let sh = self.push_g(Op::Shl(v, s)); self.push_g(Op::Shr(sh, s)) },
-                ScalarTy::I64 | ScalarTy::Isize | ScalarTy::Bool => v,
+                ScalarTy::I64 | ScalarTy::Isize | ScalarTy::Bool | ScalarTy::Flt => v,
             }; val = Val::Scalar(nv, Some(dst)); }
         Some(val) }
     fn parse_unary(&mut self, c: &mut Cursor<'_>) -> Option<Val> {
@@ -572,7 +630,9 @@ impl<'a> LowerCtx<'a> {
     fn parse_unary_inner(&mut self, c: &mut Cursor<'_>) -> Option<Val> {
         if c.eat_sym("-") {
             if let Some(&Tok::Int(v, ty)) = c.peek() { c.pos += 1; return Some(Val::Scalar(self.prog.push(Op::Const(v.checked_neg()?)), ty)); }
-            let rv = self.parse_unary(c)?; let ((r, rty), z) = (scalar_id(&rv)?, self.prog.push(Op::Const(0))); let res = self.push_g(Op::Sub(z, r));
+            let rv = self.parse_unary(c)?; let ((r, rty), z) = (scalar_id(&rv)?, self.prog.push(Op::Const(0)));
+            if rty.is_some_and(ScalarTy::is_float) { return Some(Val::Scalar(self.push_g(Op::WrapSub(z, r)), rty)); }
+            let res = self.push_g(Op::Sub(z, r));
             if let Some(t) = rty.filter(|t| t.is_narrow() && !t.is_unsigned()) { self.emit_range_check(res, t); }
             return Some(Val::Scalar(res, rty)); }
         if c.eat_sym("!") {
@@ -587,21 +647,35 @@ impl<'a> LowerCtx<'a> {
         self.parse_postfix(c) }
     fn parse_array_lit(&mut self, c: &mut Cursor<'_>, elem_hint: Option<ScalarTy>) -> Option<Val> {
         let first = self.parse_expr(c)?;
-        let (elems, ety) = if c.eat_sym(";") {
-            let (v, vty) = scalar_id(&first)?; let len_v = self.parse_expr(c)?; let len = usize::try_from(self.const_of(scalar_id(&len_v)?.0)?).ok()?;
-            if len == 0 || len > 64 || !c.eat_sym("]") { return None; }
-            (vec![v; len], elem_hint.or(vty).unwrap_or(ScalarTy::I64))
+        let (ety, len, uniform_c, init_vals) = if c.eat_sym(";") {
+            let (v, vty) = scalar_id(&first)?; let lv = self.parse_expr(c)?;
+            let len = usize::try_from(self.const_of(scalar_id(&lv)?.0)?).ok()?;
+            if len == 0 || !c.eat_sym("]") { return None; }
+            let ety = elem_hint.or(vty).unwrap_or(ScalarTy::I64);
+            if let Some(cv) = self.const_of(v) {
+                if len > MAX_SYM_SLICE_LEN { return None; } (ety, len, Some(cv), Vec::new())
+            } else { if len > 64 { return None; } (ety, len, None, vec![v; len]) }
         } else {
-            let mut xs = vec![scalar_id(&first)?]; let mut closed = c.eat_sym("]");
-            while !closed && c.eat_sym(",") { if c.eat_sym("]") { closed = true; break; } let ev = self.parse_expr(c)?; xs.push(scalar_id(&ev)?); if xs.len() > 64 { return None; } }
+            let (mut xs, mut closed) = (vec![scalar_id(&first)?], c.eat_sym("]"));
+            while !closed && c.eat_sym(",") {
+                if c.eat_sym("]") { closed = true; break; }
+                xs.push(scalar_id(&self.parse_expr(c)?)?); if xs.len() > 64 { return None; }
+            }
             if !closed && !c.eat_sym("]") { return None; }
             let ety = elem_hint.or_else(|| xs.iter().find_map(|(_, t)| *t)).unwrap_or(ScalarTy::I64);
-            (xs.into_iter().map(|(id, _)| id).collect(), ety)
-        }; let reg = self.alloc_region(); let all_same = elems.first().and_then(|&id| self.const_of(id)).filter(|&cv| elems.iter().all(|&id| self.const_of(id) == Some(cv)));
-        let bid = if let Some(cv) = all_same { self.prog.add_buf(format!("__arr_{reg}"), elems.len(), true, reg, 0, Domain::exact(cv)) } else {
-            let id = self.prog.add_buf(format!("__arr_{reg}"), elems.len(), true, reg, 0, ety.domain());
-            for (k, &val) in elems.iter().enumerate() { let ki = self.prog.push(Op::Const(k as i64)); let st = self.push_g(Op::Store { buf: id, idx: ki, val }); self.stores.push(st); } id };
-        Some(Val::Buf(BufBind { id: bid, base_const: 0, base_node: None, len_const: elems.len(), len_node: None, root_len: None, mutable: true, elem_ty: ety, is_str: false })) }
+            let elems: Vec<usize> = xs.into_iter().map(|(id, _)| id).collect();
+            let uc = elems.first().and_then(|&i| self.const_of(i))
+                .filter(|&cv| elems.iter().all(|&i| self.const_of(i) == Some(cv)));
+            (ety, elems.len(), uc, if uc.is_some() { Vec::new() } else { elems })
+        };
+        let (reg, dom) = (self.alloc_region(), uniform_c.map_or_else(|| ety.domain(), Domain::exact));
+        let id = self.prog.add_buf(format!("__arr_{reg}"), len, true, reg, 0, dom);
+        for (k, val) in init_vals.into_iter().enumerate() {
+            let ki = self.prog.push(Op::Const(k as i64));
+            let st = self.push_g(Op::Store { buf: id, idx: ki, val }); self.stores.push(st);
+        }
+        Some(Val::Buf(BufBind { id, base_const: 0, base_node: None, len_const: len, len_node: None,
+            root_len: None, mutable: true, resizable: false, elem_ty: ety, is_str: false })) }
     fn parse_struct_lit(&mut self, name: &str, c: &mut Cursor<'_>) -> Option<Val> {
         let (def, mut map, mut base_fs) = (self.file.structs.get(name)?, BTreeMap::new(), None);
         while !c.eat_sym("}") {
@@ -612,7 +686,8 @@ impl<'a> LowerCtx<'a> {
         let mut ordered = Vec::with_capacity(def.fields.len());
         for (fname, fty) in &def.fields {
             let v = map.remove(fname).or_else(|| base_fs.as_ref()?.iter().find(|(k, _)| k == fname).map(|(_, v)| v.clone()))?;
-            let fv = match fty { FieldTy::Scalar(st) => Val::Scalar(scalar_id(&v)?.0, Some(*st)), FieldTy::Slice(..) | FieldTy::Str => v, FieldTy::Opaque => Val::Opaque };
+            let fv = match fty { FieldTy::Scalar(st) => Val::Scalar(scalar_id(&v)?.0, Some(*st)),
+                FieldTy::Slice(..) | FieldTy::Array(..) | FieldTy::Str => v, FieldTy::Opaque => Val::Opaque };
             ordered.push((fname.clone(), fv)); }
         Some(Val::Struct(name.to_string(), ordered)) }
     fn parse_range_or_idx(&mut self, c: &mut Cursor<'_>, end_sym: &str) -> Option<RangeOrIdx> {
@@ -631,16 +706,24 @@ impl<'a> LowerCtx<'a> {
         if c.eat_sym("(") {
             if let Some(st) = self.file.resolve_scalar(&base_owned) {
                 if sub == "from" { let arg = self.parse_expr(c)?; return c.eat_sym(")").then_some(Val::Scalar(scalar_id(&arg)?.0, Some(st))); }
-                if matches!(sub.as_str(), "from_le_bytes" | "from_be_bytes") && matches!(st, ScalarTy::U16 | ScalarTy::U32) {
+                if sub == "try_from" {
+                    let arg = self.parse_expr(c)?; if !c.eat_sym(")") { return None; }
+                    let ((v, _), (lo, hi)) = (scalar_id(&arg)?, st.bounds());
+                    let is_some = self.in_bounds(v, lo, hi, true);
+                    return Some(Val::Opt { is_some, payload: Box::new(Val::Scalar(v, Some(st))) }); }
+                if matches!(sub.as_str(), "from_le_bytes" | "from_be_bytes") && st.bits() >= 8 {
                     let arg = self.parse_expr(c)?; if !c.eat_sym(")") { return None; }
                     let Val::Buf(bb) = arg else { return None; }; let (nbytes, be, mut acc) = (st.bits() / 8, sub == "from_be_bytes", None);
-                    if bb.len_node.is_some() || bb.len_const != nbytes || bb.elem_ty != ScalarTy::U8 { return None; }
+                    if nbytes == 0 || nbytes > 8 || bb.len_node.is_some() || bb.len_const != nbytes || bb.elem_ty != ScalarTy::U8 { return None; }
                     for k in 0..nbytes {
                         let ki = self.prog.push(Op::Const(k as i64)); let ri = self.buf_index(bb, ki); let b = self.push_g(Op::Load { buf: bb.id, idx: ri });
-                        let sh = if be { ((nbytes - 1 - k) * 8) as u8 } else { (k * 8) as u8 }; let term = if sh == 0 { b } else { self.push_g(Op::Shl(b, sh)) };
+                        let sh = if be { ((nbytes - 1 - k) * 8) as u8 } else { (k * 8) as u8 };
+                        let term = if sh == 0 { b } else if sh < 64 { self.push_g(Op::Shl(b, sh)) } else { self.prog.push(Op::Const(0)) };
                         acc = Some(match acc { Some(a) => self.push_g(Op::BitOr(a, term)), None => term }); }
                     return Some(Val::Scalar(acc?, Some(st))); }
                 return None; }
+            if self.mono_mode && matches!(base_owned.as_str(), "f32" | "f64") && sub == "from_bits" {
+                let arg = self.parse_expr(c)?; return c.eat_sym(")").then_some(Val::Scalar(scalar_id(&arg)?.0, Some(ScalarTy::Flt))); }
             if (is_opt && sub == "Some") || (is_res && sub == "Ok") { let v = self.parse_expr(c)?; if !c.eat_sym(")") { return None; } return Some(Val::Opt { is_some: self.prog.push(Op::Const(1)), payload: Box::new(v) }); }
             if is_res && sub == "Err" { return self.parse_err_ctor(c); }
             return self.parse_call(&format!("{base_owned}::{sub}"), None, None, c); }
@@ -650,10 +733,19 @@ impl<'a> LowerCtx<'a> {
         let (cv, cty) = *self.file.consts.get(&format!("{base_owned}::{sub}"))?;
         Some(Val::Scalar(self.prog.push(Op::Const(cv)), cty)) }
     fn parse_err_ctor(&mut self, c: &mut Cursor<'_>) -> Option<Val> {
-        let (start, mut d) = (c.pos, 1usize); while let Some(t) = c.next() { match t { Tok::Sym("(") => d += 1, Tok::Sym(")") => { d -= 1; if d == 0 { break; } } _ => {} } }
-        let body = c.toks.get(start..c.pos.saturating_sub(1)).unwrap_or(&[]);
-        if body.iter().any(|t| matches!(t, Tok::Sym("/" | "%" | "[" | "<<" | ">>" | "+" | "-" | "*")) || matches!(t, Tok::Ident(w) if w == "unwrap" || w == "expect")) {
-            let end = c.pos; c.pos = start; let _ = self.parse_expr(c)?; if c.pos + 1 != end { return None; } c.pos = end; }
+        let (start, mut d) = (c.pos, 1usize);
+        while let Some(t) = c.next() {
+            match t { Tok::Sym("(") => d += 1, Tok::Sym(")") => { d -= 1; if d == 0 { break; } } _ => {} } }
+        let (end, body) = (c.pos, c.toks.get(start..c.pos.saturating_sub(1)).unwrap_or(&[]));
+        let must_check = body.iter().any(|t| matches!(t, Tok::Sym("/" | "%" | "[" | "<<" | ">>"))
+            || matches!(t, Tok::Ident(w) if w == "unwrap" || w == "expect"));
+        if must_check || body.iter().any(|t| matches!(t, Tok::Sym("+" | "-" | "*"))) {
+            let saved = (!must_check).then(|| (self.prog.clone(), self.stores.len(), self.next_region));
+            c.pos = start;
+            if self.parse_expr(c).is_some() && c.pos + 1 == end { c.pos = end; }
+            else if let Some((sp, sl, nr)) = saved {
+                (self.prog, self.next_region) = (sp, nr); self.stores.truncate(sl); c.pos = end;
+            } else { return None; } }
         Some(self.mk_none()) }
     fn checked_unsigned_add_sub(&mut self, base: usize, r: usize, is_add: bool) -> (usize, usize) {
         let old_g = self.cur_guard;
@@ -699,7 +791,18 @@ impl<'a> LowerCtx<'a> {
                     "checked_sub" if eff.is_unsigned() => self.checked_unsigned_add_sub(base, r, false),
                     "checked_sub" if eff.is_narrow() => { let d = self.push_g(Op::Sub(base, r)); (self.in_bounds(d, lo, hi, true), d) }
                     "checked_mul" if matches!(eff, ScalarTy::U8 | ScalarTy::U16 | ScalarTy::I8 | ScalarTy::I16 | ScalarTy::I32) => { let p = self.push_g(Op::Mul(base, r)); (self.in_bounds(p, lo, hi, true), p) }
-                    "checked_div" | "checked_rem" if eff.is_unsigned() => { let z = self.prog.push(Op::Const(0)); let ok = self.push_g(Op::Cmp(CmpKind::Ne, r, z)); self.cur_guard = self.and_guard(old_g, (ok, true)); let q = self.push_g(if m == "checked_div" { Op::Div(base, r) } else { Op::Rem(base, r) }); self.cur_guard = old_g; (ok, q) }
+                    "checked_div" | "checked_rem" => {
+                        let z = self.prog.push(Op::Const(0)); let nz = self.push_g(Op::Cmp(CmpKind::Ne, r, z));
+                        let ok = if eff.is_unsigned() { nz } else {
+                            let (mn, m1) = (self.prog.push(Op::Const(lo)), self.prog.push(Op::Const(-1)));
+                            let eq_mn = self.push_g(Op::Cmp(CmpKind::Eq, base, mn));
+                            let eq_m1 = self.push_g(Op::Cmp(CmpKind::Eq, r, m1));
+                            let ov = self.push_g(Op::Select { cond: eq_mn, t_val: eq_m1, f_val: z });
+                            let no_ov = self.push_g(Op::Cmp(CmpKind::Eq, ov, z));
+                            self.push_g(Op::Select { cond: nz, t_val: no_ov, f_val: z }) };
+                        self.cur_guard = self.and_guard(old_g, (ok, true));
+                        let op = if m == "checked_div" { Op::Div(base, r) } else { Op::Rem(base, r) };
+                        let q = self.push_g(op); self.cur_guard = old_g; (ok, q) }
                     _ => return None, };
                 Some(Val::Opt { is_some: ok, payload: Box::new(Val::Scalar(val, Some(eff))) }) }
             "abs" | "unsigned_abs" if args.is_empty() => {
@@ -738,6 +841,71 @@ impl<'a> LowerCtx<'a> {
                 let rid = acc?;
                 if let Some(&bl) = self.utf8.byte_loads.get(&base) { self.utf8.ascii_byte_preds.insert(rid, bl); }
                 Some(Val::Scalar(rid, Some(ScalarTy::Bool))) }
+            "wrapping_neg" if args.is_empty() => {
+                let z = self.prog.push(Op::Const(0)); let mut res = self.push_g(Op::WrapSub(z, base));
+                if let Some(t) = ty.filter(|t| t.is_narrow() && t.is_unsigned()) {
+                    let mk = self.prog.push(Op::Const(t.bounds().1)); res = self.push_g(Op::BitAnd(res, mk)); }
+                Some(Val::Scalar(res, ty)) }
+            "saturating_mul" => {
+                let (r, rt) = scalar_id(args.first()?)?; let eff = ty.or(rt)?;
+                use ScalarTy as S;
+                if !matches!(eff, S::U8 | S::U16 | S::I8 | S::I16 | S::I32) { return None; }
+                let ((lo, hi), raw) = (eff.bounds(), self.push_g(Op::Mul(base, r)));
+                let (lok, hik) = (self.prog.push(Op::Const(lo)), self.prog.push(Op::Const(hi)));
+                let c1 = self.push_g(Op::Cmp(CmpKind::Lt, raw, lok));
+                let s1 = self.push_g(Op::Select { cond: c1, t_val: lok, f_val: raw });
+                let c2 = self.push_g(Op::Cmp(CmpKind::Gt, s1, hik));
+                Some(Val::Scalar(self.push_g(Op::Select { cond: c2, t_val: hik, f_val: s1 }), Some(eff))) }
+            "leading_zeros" | "count_ones" if args.is_empty() => {
+                let bits = ty.map_or(64, ScalarTy::bits);
+                let res = if let Some(cv) = self.const_of(base) {
+                    let mask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 }; let u = (cv as u64) & mask;
+                    let v = if m == "count_ones" { u.count_ones() }
+                        else { u.leading_zeros().saturating_sub(64 - bits as u32) };
+                    self.prog.push(Op::Const(i64::from(v)))
+                } else {
+                    let z = self.prog.push(Op::Const(0)); let is_z = self.push_g(Op::Cmp(CmpKind::Eq, base, z));
+                    let (zt, f_val) = if m == "leading_zeros" {
+                        (self.prog.push(Op::Const(bits as i64)),
+                         self.prog.add_named_param("__lzcnt", Domain::range(0, (bits - 1) as i64)))
+                    } else { (z, self.prog.add_named_param("__popcnt", Domain::range(1, bits as i64))) };
+                    self.push_g(Op::Select { cond: is_z, t_val: zt, f_val })
+                }; Some(Val::Scalar(res, Some(ScalarTy::U32))) }
+            "abs_diff" => {
+                let ((r, rt), old_g) = (scalar_id(args.first()?)?, self.cur_guard); let eff = ty.or(rt)?;
+                let ge = self.push_g(Op::Cmp(CmpKind::Ge, base, r));
+                self.cur_guard = self.and_guard(old_g, (ge, true)); let d1 = self.push_g(Op::Sub(base, r));
+                self.cur_guard = self.and_guard(old_g, (ge, false)); let d2 = self.push_g(Op::Sub(r, base));
+                self.cur_guard = old_g;
+                let rty = eff.as_str().strip_prefix('i')
+                    .and_then(|s| ScalarTy::from_name(&format!("u{s}"))).unwrap_or(eff);
+                Some(Val::Scalar(self.push_g(Op::Select { cond: ge, t_val: d1, f_val: d2 }), Some(rty))) }
+            "is_power_of_two" if args.is_empty() && ty.is_some_and(ScalarTy::is_unsigned) => {
+                let (z, one, old_g) = (self.prog.push(Op::Const(0)), self.prog.push(Op::Const(1)), self.cur_guard);
+                let pos = self.push_g(Op::Cmp(CmpKind::Gt, base, z));
+                self.cur_guard = self.and_guard(old_g, (pos, true));
+                let xm1 = self.push_g(Op::Sub(base, one)); let band = self.push_g(Op::BitAnd(base, xm1));
+                let eq0 = self.push_g(Op::Cmp(CmpKind::Eq, band, z)); self.cur_guard = old_g;
+                Some(Val::Scalar(self.push_g(Op::Select { cond: pos, t_val: eq0, f_val: z }), Some(ScalarTy::Bool))) }
+            "trailing_zeros" if args.is_empty() => {
+                let bits = ty.map_or(64, ScalarTy::bits) as u8;
+                Some(Val::Scalar(self.push_g(Op::Tzcnt(base, bits)), Some(ScalarTy::U32)))
+            }
+            "into" if args.is_empty() && self.mono_mode => Some(Val::Scalar(base, ty)),
+            "try_into" if args.is_empty() && self.mono_mode => {
+                let ok = self.in_bounds(base, 0, i64::MAX, true);
+                Some(Val::Opt { is_some: ok, payload: Box::new(Val::Scalar(base, Some(ScalarTy::Usize))) })
+            }
+            "mul_add" if args.len() == 2 && self.mono_mode => {
+                let (a0, _) = scalar_id(args.first()?)?; let (a1, _) = scalar_id(args.get(1)?)?;
+                let prod = self.push_g(Op::WrapMul(base, a0));
+                Some(Val::Scalar(self.push_g(Op::WrapAdd(prod, a1)), Some(ScalarTy::Flt)))
+            }
+            "abs" | "sqrt" | "floor" | "ceil" | "round" if args.is_empty() && self.mono_mode && ty.is_some_and(ScalarTy::is_float) => Some(Val::Scalar(base, ty)),
+            "to_bits" if args.is_empty() && self.mono_mode && ty.is_some_and(ScalarTy::is_float) => {
+                let mask = self.prog.push(Op::Const(4_294_967_295));
+                Some(Val::Scalar(self.push_g(Op::BitAnd(base, mask)), Some(ScalarTy::U32)))
+            }
             _ if ty == Some(ScalarTy::Usize) => {
                 let st = self.self_ty.as_deref().filter(|s| self.file.enums.contains_key(*s))?;
                 let mut all = vec![Val::Scalar(base, ty)]; all.extend(args); self.inline_call(&format!("{st}::{m}"), &all, &[]) }
@@ -768,6 +936,15 @@ impl<'a> LowerCtx<'a> {
                 let mut_req = m == "split_at_mut"; let mv = self.parse_expr(c)?; let mid = scalar_id(&mv)?; if !c.eat_sym(")") { return None; }
                 let ((_, left), (_, right)) = (self.make_subslice(bb, None, Some(mid), false, false, mut_req)?, self.make_subslice(bb, Some(mid), None, false, false, mut_req)?);
                 Some(Val::Tuple(vec![Val::Buf(left), Val::Buf(right)])) }
+            "split_at_checked" | "split_at_mut_checked" => {
+                let mut_req = m == "split_at_mut_checked"; if mut_req && !bb.mutable { return None; }
+                let mv = self.parse_expr(c)?; let mid = scalar_id(&mv)?; if !c.eat_sym(")") { return None; }
+                let (ok1, left) = self.make_subslice(bb, None, Some(mid), false, true, mut_req)?;
+                let (_, right) = self.make_subslice(bb, Some(mid), None, false, true, mut_req)?;
+                Some(Val::Opt { is_some: ok1?, payload: Box::new(Val::Tuple(vec![Val::Buf(left), Val::Buf(right)])) }) }
+            "lease" => c.eat_sym(")").then_some(Val::Buf(BufBind { mutable: false, resizable: false, is_str: false, ..bb })),
+            "lease_mut" if bb.mutable => c.eat_sym(")").then_some(Val::Buf(BufBind { mutable: true, resizable: false, is_str: false, ..bb })),
+            "clear" if bb.mutable && bb.resizable => c.eat_sym(")").then(|| { self.havoc_buf(bb); Val::Tuple(Vec::new()) }),
             "split_first" => {
                 if !c.eat_sym(")") { return None; }
                 let (ln, z, one, old_g) = (self.buf_len_node(bb), self.prog.push(Op::Const(0)), self.prog.push(Op::Const(1)), self.cur_guard);
@@ -824,7 +1001,15 @@ impl<'a> LowerCtx<'a> {
             "copied" | "cloned" => c.eat_sym(")").then_some(Val::Opt { is_some, payload: Box::new(payload) }),
             "unwrap" | "expect" => { let mut d = 1usize; while let Some(t) = c.next() { match t { Tok::Sym("(") => d += 1, Tok::Sym(")") => { d -= 1; if d == 0 { break; } } _ => {} } } self.push_g(Op::PanicIfZero(is_some, 1)); Some(payload) }
             "unwrap_or" => { let def = self.parse_expr(c)?; if !c.eat_sym(")") { return None; } self.merge_val(is_some, payload, def, self.cur_guard) }
-            "unwrap_or_default" => { if !c.eat_sym(")") { return None; } let def = self.zero_like(&payload); self.merge_val(is_some, payload, def, self.cur_guard) }
+            "unwrap_or_default" => {
+                if !c.eat_sym(")") { return None; }
+                if let Val::Buf(bb) = payload {
+                    let (z, bln) = (self.prog.push(Op::Const(0)), self.buf_len_node(bb));
+                    let mlen = self.push_g(Op::Select { cond: is_some, t_val: bln, f_val: z });
+                    return Some(Val::Buf(BufBind { len_node: Some(mlen), ..bb }));
+                }
+                let def = self.zero_like(&payload); self.merge_val(is_some, payload, def, self.cur_guard)
+            }
             "ok_or" => { let _ = self.parse_err_ctor(c)?; Some(Val::Opt { is_some, payload: Box::new(payload) }) } _ => None,
         } }
     fn is_await_next(c: &Cursor<'_>) -> bool { matches!(c.peek(), Some(Tok::Sym("."))) && matches!(c.peek_at(1), Some(Tok::Ident(w)) if w == "await") }
@@ -859,7 +1044,16 @@ impl<'a> LowerCtx<'a> {
             Val::Struct(sn, fs) => Val::Struct(sn.clone(), fs.iter().map(|(k, fv)| (k.clone(), self.havoc_val(fv))).collect()),
             Val::Opt { payload, .. } => Val::Opt { is_some: self.prog.add_named_param("__havoc_ok", Domain::range(0, 1)), payload: Box::new(self.havoc_val(payload)) },
             Val::Tuple(xs) => Val::Tuple(xs.iter().map(|x| self.havoc_val(x)).collect()),
-            Val::Buf(bb) => { if bb.mutable { self.havoc_buf(*bb); } Val::Buf(*bb) } Val::Opaque => Val::Opaque, } }
+            Val::Buf(bb) => {
+                if bb.mutable {
+                    self.havoc_buf(*bb);
+                    if bb.resizable {
+                        let new_len = self.prog.add_named_param("__havoc_len", Domain::range(0, MAX_SYM_SLICE_LEN as i64));
+                        return Val::Buf(BufBind { base_const: 0, base_node: None, len_node: Some(new_len), root_len: Some(new_len), ..*bb });
+                    }
+                }
+                Val::Buf(*bb)
+            } Val::Opaque => Val::Opaque, } }
     fn havoc_mut_args(&mut self, targets: &[MutTarget], args: &[Val]) {
         let mut done_bufs = BTreeSet::new();
         for (tgt, arg) in targets.iter().zip(args) {
@@ -874,11 +1068,12 @@ impl<'a> LowerCtx<'a> {
         let mut base_var: Option<String> = None;
         let mut base = match c.peek()? {
             &Tok::Int(v, ty) => { c.pos += 1; Val::Scalar(self.prog.push(Op::Const(v)), ty) }
+            Tok::Sym("@f") if self.mono_mode => { c.pos += 1; Val::Scalar(self.prog.push(Op::Const(1)), Some(ScalarTy::Flt)) }
             &Tok::Str(slen, is_ascii) => {
                 c.pos += 1;
                 let reg = self.alloc_region(); let bid = self.prog.add_buf(format!("__str_{reg}"), slen.max(1), false, reg, 0, Domain::range(0, if is_ascii { 127 } else { 255 }));
                 if is_ascii { self.utf8.str_ascii.insert((bid, 0, None)); }
-                Val::Buf(BufBind { id: bid, base_const: 0, base_node: None, len_const: slen, len_node: None, root_len: None, mutable: false, elem_ty: ScalarTy::U8, is_str: true }) }
+                Val::Buf(BufBind { id: bid, base_const: 0, base_node: None, len_const: slen, len_node: None, root_len: None, mutable: false, resizable: false, elem_ty: ScalarTy::U8, is_str: true }) }
             Tok::Sym("(") => {
                 c.pos += 1;
                 if c.eat_sym(")") { Val::Tuple(Vec::new()) } else {
@@ -932,10 +1127,24 @@ impl<'a> LowerCtx<'a> {
                 if c.eat_sym("(") {
                     let (arg_pos, recv_t, saved) = (c.pos, base_var.take().map(|n| (n, None)), self.is_async.then(|| (self.prog.clone(), self.stores.len(), self.next_region, self.inlined_fns.clone())));
                     let known = match base.clone() {
-                        Val::Scalar(id, ty) => self.parse_scalar_method(id, ty, &m, c), Val::Buf(bb) => self.parse_buf_method(bb, &m, c),
+                        Val::Scalar(id, ty) => self.parse_scalar_method(id, ty, &m, c),
+                        Val::Buf(bb) => {
+                            let r = self.parse_buf_method(bb, &m, c);
+                            if m == "clear" && r.is_some() {
+                                if let Some((ref vn, ref fld)) = recv_t {
+                                    let z = self.prog.push(Op::Const(0));
+                                    self.write_mut_target(vn, fld.as_deref(), Val::Buf(BufBind { base_const: 0, base_node: None, len_node: Some(z), root_len: Some(z), ..bb }));
+                                }
+                            }
+                            r
+                        }
                         Val::Opt { is_some, payload } => self.parse_opt_method(is_some, *payload, &m, c),
                         Val::Struct(ref sn, _) => self.parse_call(&format!("{sn}::{m}"), Some(base.clone()), recv_t.clone(), c),
-                        Val::Opaque => self.parse_call(&m, Some(Val::Opaque), None, c), Val::Tuple(_) => None, };
+                        Val::Opaque => {
+                            let cname = match (&recv_t, &self.self_ty) {
+                                (Some((n, None)), Some(st)) if n == "self" => format!("{st}::{m}"), _ => m.clone() };
+                            self.parse_call(&cname, Some(Val::Opaque), None, c) }
+                        Val::Tuple(_) => None, };
                     base = match known {
                         Some(v) => v,
                         None if self.is_async && !matches!(base, Val::Opaque | Val::Struct(..)) => {
@@ -950,7 +1159,9 @@ impl<'a> LowerCtx<'a> {
             } else { break; } }
         Some(base) }
     fn parse_call(&mut self, name: &str, receiver: Option<Val>, recv_target: MutTarget, c: &mut Cursor<'_>) -> Option<Val> {
-        let (recv_opaque, mut args, mut targets) = (matches!(receiver, Some(Val::Opaque)), Vec::new(), Vec::new()); if let Some(rv) = receiver { args.push(rv); targets.push(recv_target); }
+        let (has_recv, recv_opaque) = (receiver.is_some(), matches!(receiver, Some(Val::Opaque)));
+        let (mut args, mut targets) = (Vec::new(), Vec::new());
+        if let Some(rv) = receiver { args.push(rv); targets.push(recv_target); }
         while !c.eat_sym(")") { targets.push(self.peek_mut_target(c)); args.push(self.parse_expr(c)?); let _ = c.eat_sym(","); }
         match name {
             "zero_alloc" => { let (Val::Buf(bb), Val::Scalar(ln, _)) = (args.first()?, args.get(1)?) else { return None; }; let n = self.push_g(Op::Alloc { buf: bb.id, len: usize::try_from(self.const_of(*ln)?).ok()? }); self.stores.push(n); Some(Val::Scalar(n, None)) }
@@ -959,22 +1170,58 @@ impl<'a> LowerCtx<'a> {
             "zero_uninit_write" => { let (Val::Buf(bb), Val::Scalar(idx, _), Val::Scalar(val, _)) = (args.first()?, args.get(1)?, args.get(2)?) else { return None; }; let ri = self.buf_index(*bb, *idx); let n = self.push_g(Op::Store { buf: bb.id, idx: ri, val: *val }); self.stores.push(n); Some(Val::Scalar(n, None)) }
             "zero_uninit_read" => { let (Val::Buf(bb), Val::Scalar(idx, _)) = (args.first()?, args.get(1)?) else { return None; }; let ri = self.buf_index(*bb, *idx); Some(Val::Scalar(self.push_g(Op::Load { buf: bb.id, idx: ri }), Some(bb.elem_ty))) }
             _ => {
-                let saved = self.is_async.then(|| (self.prog.clone(), self.stores.len(), self.next_region, self.inlined_fns.clone()));
+                let has_sum = self.lookup_summary(name, has_recv).is_some();
+                let saved = (self.is_async || has_sum)
+                    .then(|| (self.prog.clone(), self.stores.len(), self.next_region, self.inlined_fns.clone()));
                 if let Some(v) = self.inline_call(name, &args, &targets) { return Some(v); }
-                if self.is_async && (recv_opaque || Self::is_await_next(c)) {
-                    if let Some((sp, sl, nr, inf)) = saved { (self.prog, self.next_region, *self.inlined_fns) = (sp, nr, inf); self.stores.truncate(sl); }
+                if let Some((sp, sl, nr, inf)) = saved {
+                    (self.prog, self.next_region, *self.inlined_fns) = (sp, nr, inf); self.stores.truncate(sl); }
+                if let Some(v) = self.apply_fn_summary(name, has_recv, &args, &targets) { return Some(v); }
+                if (self.is_async || self.mono_mode) && (recv_opaque || Self::is_await_next(c)) {
                     self.havoc_mut_args(&targets, &args); return Some(Val::Opaque); }
                 None }
         } }
+    fn check_call_alias(&mut self, name: &str, args: &[Val]) {
+        let bufs: Vec<_> = args.iter().filter_map(|a| if let Val::Buf(b) = a { Some(*b) } else { None }).collect();
+        for (i, a) in bufs.iter().enumerate() {
+            for b in bufs.get(i + 1..).unwrap_or(&[]) {
+                if a.id == b.id && (a.mutable || b.mutable) && a.base_node.is_none() && b.base_node.is_none()
+                    && a.base_const < b.base_const + b.len_const && b.base_const < a.base_const + a.len_const {
+                    if let Some(r) = self.prog.bufs.get(usize::from(a.id)).cloned() {
+                        self.prog.add_buf(format!("__alias_{name}"), b.len_const.max(1), true, r.region,
+                            r.offset + b.base_const, r.elem_domain); } } } } }
+    fn lookup_summary(&self, name: &str, has_recv: bool) -> Option<&FnSummary> {
+        if let Some(Some(s)) = self.summaries.get(name) { return Some(s); }
+        if !has_recv { if let Some((_, short)) = name.rsplit_once("::") {
+            if let Some(Some(s)) = self.summaries.get(short) { if !s.is_method { return Some(s); } } } }
+        None }
+    fn apply_fn_summary(&mut self, name: &str, has_recv: bool, args: &[Val], targets: &[MutTarget]) -> Option<Val> {
+        let sum = self.lookup_summary(name, has_recv)?.clone();
+        if sum.param_domains.len() != args.len() { return None; }
+        self.check_call_alias(name, args);
+        for (arg, pdom) in args.iter().zip(&sum.param_domains) {
+            if let Some(d) = pdom {
+                let vid = match arg { Val::Scalar(x, _) => *x, Val::Buf(b) => self.buf_len_node(*b), _ => return None };
+                let ok = self.in_bounds(vid, d.lo, d.hi, true); self.push_g(Op::PanicIfZero(ok, 3)); } }
+        let mut_tgts: Vec<MutTarget> = targets.iter().enumerate()
+            .map(|(i, t)| if i < 64 && (sum.mut_params & (1u64 << i)) != 0 { t.clone() } else { None }).collect();
+        self.havoc_mut_args(&mut_tgts, args);
+        match sum.ret {
+            SummaryRet::Unit => Some(Val::Tuple(Vec::new())),
+            SummaryRet::Scalar(st, rd) => Some(Val::Scalar(
+                self.prog.add_named_param("__call_ret", rd.unwrap_or_else(|| st.domain())), Some(st))),
+            SummaryRet::Opt(st_o, rd) => {
+                let ok = self.prog.add_named_param("__call_ok", Domain::range(0, 1));
+                let pay = match st_o {
+                    Some(st) => Val::Scalar(self.prog.add_named_param(
+                        "__call_ret", rd.unwrap_or_else(|| st.domain())), Some(st)),
+                    None => Val::Tuple(Vec::new()), };
+                Some(Val::Opt { is_some: ok, payload: Box::new(pay) }) }
+            SummaryRet::Struct(ref sn) => Some(add_struct_params(self, "__call_ret", sn, false)?.0), } }
     fn inline_call(&mut self, name: &str, args: &[Val], mut_targets: &[MutTarget]) -> Option<Val> {
         if self.depth >= 4 { return None; }
         let item = self.file.fns.iter().find(|f| f.name == name)?; if item.is_unsafe { return None; }
-        let bufs: Vec<BufBind> = args.iter().filter_map(|a| if let Val::Buf(b) = a { Some(*b) } else { None }).collect();
-        for (i, a) in bufs.iter().enumerate() {
-            for b in bufs.get(i + 1..).unwrap_or(&[]) {
-                if a.id == b.id && (a.mutable || b.mutable) && a.base_node.is_none() && b.base_node.is_none() && a.base_const < b.base_const + b.len_const && b.base_const < a.base_const + a.len_const {
-                    if let Some(r) = self.prog.bufs.get(usize::from(a.id)).cloned() { self.prog.add_buf(format!("__alias_{name}"), b.len_const.max(1), true, r.region, r.offset + b.base_const, r.elem_domain); } }
-            } }
+        self.check_call_alias(name, args);
         let mut cc = Cursor { toks: self.toks, pos: item.sig_pos }; let gpos = cc.pos; if !cc.eat_empty_generics() { if !item.is_async { return None; } cc.pos = gpos; cc.skip_angles(); }
         if !cc.eat_sym("(") { return None; }
         let (mut nv, mut ai, mut dm, mut mut_params, mut cmr) = (BTreeMap::new(), 0usize, FnMeta::default(), Vec::new(), BTreeSet::new());
@@ -1022,7 +1269,7 @@ impl<'a> LowerCtx<'a> {
             let Val::Tuple(xs) = val else { return None; }; let mut i = 0usize;
             while !c.eat_sym(")") { let _ = c.eat_ident("mut"); let v = xs.get(i)?.clone(); i += 1; self.bind_pat(c, v)?; let _ = c.eat_sym(","); }
             return (i == xs.len()).then_some(()); }
-        let _ = c.eat_ident("mut"); let name = c.expect_ident()?;
+        let _ = c.eat_sym("&"); let _ = c.eat_ident("mut"); let name = c.expect_ident()?;
         if name != "_" { self.vars.insert(name, val); } Some(()) }
     fn match_opt_inner(&mut self, is_some: usize, payload: &Val, c: &mut Cursor<'_>) -> Option<(usize, Option<(String, Val)>)> {
         let _ = c.eat_ident("mut"); let (inner_c, inner_b) = self.parse_match_pat(payload, c)?; if !c.eat_sym(")") { return None; }
@@ -1134,31 +1381,63 @@ impl<'a> LowerCtx<'a> {
             _ => scalar_id(&self.parse_expr(c)?)?.0,
         }; let mut d = 1usize; while let Some(t) = c.next() { match t { Tok::Sym("(") => d += 1, Tok::Sym(")") => { d -= 1; if d == 0 { break; } } _ => {} } }
         let _ = c.eat_sym(";"); self.push_g(Op::PanicIfZero(cond, 3)); self.cur_guard = self.and_guard(self.cur_guard, (cond, true)); Some(()) }
-    fn looks_like_store(&self, c: &Cursor<'_>) -> bool {
-        let mut k = c.pos + 1; if !matches!(c.toks.get(k), Some(Tok::Sym("["))) { return false; }
+    fn looks_like_store(&self, c: &Cursor<'_>, off: usize) -> bool {
+        let mut k = c.pos + off; if !matches!(c.toks.get(k), Some(Tok::Sym("["))) { return false; }
         let mut d = 1usize; k += 1; while k < c.toks.len() && d > 0 { match c.toks.get(k) { Some(Tok::Sym("[")) => d += 1, Some(Tok::Sym("]")) => d -= 1, _ => {} } k += 1; }
-        matches!(c.toks.get(k), Some(Tok::Sym("=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^="))) }
+        matches!(c.toks.get(k), Some(Tok::Sym(op)) if is_assign_op(op)) }
     fn looks_like_assign(&self, c: &Cursor<'_>) -> bool {
         let off = usize::from(matches!(c.peek(), Some(Tok::Sym("*"))));
         matches!(c.peek_at(off), Some(Tok::Ident(nm)) if self.vars.contains_key(nm))
-            && matches!(c.peek_at(off + 1), Some(Tok::Sym("=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>="))) }
+            && matches!(c.peek_at(off + 1), Some(Tok::Sym(op)) if is_assign_op(op)) }
     fn parse_let_type_hint(&self, c: &mut Cursor<'_>) -> Option<Option<ScalarTy>> {
         if !c.eat_sym(":") { return Some(None); }
         let in_br = c.eat_sym("["); let hint = if let Some(Tok::Ident(s)) = c.peek() { self.file.resolve_scalar(s) } else { None };
         if in_br { c.skip_until("]", "]", true); let _ = c.eat_sym("]"); } else { c.skip_until("=", ";", true); }
         Some(hint) }
+    fn collect_loop_pre(&self, muts: &LoopMutMap) -> LoopPreMap {
+        let mut pre = BTreeMap::new();
+        for key in muts.keys() {
+            let val = match (&key.1, self.vars.get(&key.0)) {
+                (None, Some(v)) => Some(v),
+                (Some(f), Some(Val::Struct(_, fs))) => fs.iter().find(|(k, _)| k == f).map(|(_, v)| v),
+                _ => None, };
+            if let Some(s) = val.and_then(scalar_id) { pre.insert(key.clone(), s); } }
+        pre }
     fn parse_for_loop(&mut self, c: &mut Cursor<'_>) -> Option<()> {
         let _ = c.eat_ident("mut"); let iv = c.expect_ident()?; if !c.eat_ident("in") { return None; }
-        let rev_wrap = c.eat_sym("("); let lo_v = self.parse_expr_head(c)?; let lo = self.const_of(scalar_id(&lo_v)?.0)?;
+        let rw = c.eat_sym("("); let ls = scalar_id(&self.parse_expr_head(c)?)?;
         let inc = if c.eat_sym("..=") { true } else if c.eat_sym("..") { false } else { return None };
-        let hi_v = self.parse_expr_head(c)?; let end = self.const_of(scalar_id(&hi_v)?.0)?.checked_add(i64::from(inc))?;
-        let rev = rev_wrap && { if !c.eat_sym(")") { return None; } c.eat_sym(".") && c.eat_ident("rev") && c.eat_sym("(") && c.eat_sym(")") }; if end < lo || (end - lo) > 32 { return None; }
-        let bp = c.pos; if lo == end { c.skip_balanced("{", "}"); return Some(()); }
-        let iv_ty = Some(if lo >= 0 { ScalarTy::Usize } else { ScalarTy::I64 }); let ks: Vec<i64> = if rev { (lo..end).rev().collect() } else { (lo..end).collect() };
-        for k in ks {
-            c.pos = bp; let kid = self.prog.push(Op::Const(k)); if iv != "_" { self.vars.insert(iv.clone(), Val::Scalar(kid, iv_ty)); }
-            if self.parse_block(c)?.2 { return None; } }
-        Some(()) }
+        let hs = scalar_id(&self.parse_expr_head(c)?)?;
+        let rev = rw && c.eat_sym(")") && c.eat_sym(".") && c.eat_ident("rev") && c.eat_sym("(") && c.eat_sym(")");
+        if rw && !rev { return None; }
+        if let (Some(lo), Some(hi_c)) = (self.const_of(ls.0), self.const_of(hs.0)) {
+            if let Some(end) = hi_c.checked_add(i64::from(inc)).filter(|&e| e >= lo && (e - lo) <= 64) {
+                if !(self.mono_mode && self.prog.bufs.len() >= 6 && (end - lo) >= 8 && !rev) {
+                    let bp = c.pos; if lo == end { c.skip_balanced("{", "}"); return Some(()); }
+                    let iv_ty = Some(if lo >= 0 { ScalarTy::Usize } else { ScalarTy::I64 });
+                    let ks: Vec<i64> = if rev { (lo..end).rev().collect() } else { (lo..end).collect() };
+                    for k in ks {
+                        c.pos = bp; let kid = self.prog.push(Op::Const(k));
+                        if iv != "_" { self.vars.insert(iv.clone(), Val::Scalar(kid, iv_ty)); }
+                        if self.parse_block(c)?.2 { return None; } }
+                    return Some(()); } } }
+        if self.loop_depth >= 2 { return None; }
+        let (muts, _) = Self::scan_loop_mutations(self.toks, c.pos)?; let pre = self.collect_loop_pre(&muts);
+        let (old_g, old_u, old_in) = (self.cur_guard, self.utf8.clone(), self.in_loop);
+        let (prev_iv, empty_l, empty_s) = (self.vars.get(&iv).cloned(), BTreeSet::new(), BTreeMap::new());
+        self.havoc_loop_vars(&muts, &pre, &empty_l, &empty_s)?;
+        let iv_ty = ls.1.or(hs.1)
+            .or_else(|| Some(if self.const_of(ls.0).is_some_and(|v| v < 0) { ScalarTy::I64 } else { ScalarTy::Usize }));
+        let iv_id = self.prog.add_named_param("__for_iv", iv_ty.map_or_else(Domain::top, ScalarTy::domain));
+        let ge_lo = self.push_g(Op::Cmp(CmpKind::Ge, iv_id, ls.0));
+        let lt_hi = self.push_g(Op::Cmp(if inc { CmpKind::Le } else { CmpKind::Lt }, iv_id, hs.0));
+        let g1 = self.and_guard(self.cur_guard, (ge_lo, true));
+        self.cur_guard = self.and_guard(g1, (lt_hi, true));
+        if iv != "_" { self.vars.insert(iv.clone(), Val::Scalar(iv_id, iv_ty)); }
+        self.loop_depth += 1; self.in_loop = true; let res = self.parse_block(c);
+        self.loop_depth -= 1; self.in_loop = old_in; let _ = res?; self.cur_guard = old_g; self.utf8 = old_u;
+        if iv != "_" { match prev_iv { Some(pv) => { self.vars.insert(iv, pv); } None => { self.vars.remove(&iv); } } }
+        self.havoc_loop_vars(&muts, &pre, &empty_l, &empty_s) }
     fn parse_compound_rhs(&mut self, op: &str, old: usize, old_ty: Option<ScalarTy>, r: usize, r_ty: Option<ScalarTy>) -> Option<Val> {
         if op == "=" { Some(Val::Scalar(r, old_ty.or(r_ty))) } else { self.apply_binop(op.strip_suffix('=')?, old, old_ty, r, r_ty) } }
     fn scan_loop_mutations(toks: &[Tok], start: usize) -> Option<(LoopMutMap, bool)> {
@@ -1174,11 +1453,11 @@ impl<'a> LowerCtx<'a> {
                     let prev_dot = i > start + 1 && matches!(toks.get(i - 1), Some(Tok::Sym(".")));
                     if !prev_dot && matches!(toks.get(i + 1), Some(Tok::Sym("."))) {
                         if let (Some(Tok::Ident(f)), Some(Tok::Sym(op))) = (toks.get(i + 2), toks.get(i + 3)) {
-                            let bit = match *op { "+=" => 1u8, "-=" => 2u8, "=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" => 4u8, _ => 0 };
+                            let bit = match *op { "+=" => 1u8, "-=" => 2u8, s if is_assign_op(s) => 4u8, _ => 0 };
                             if bit != 0 { *muts.entry((nm.clone(), Some(f.clone()))).or_insert(0) |= bit; } }
                     } else if !prev_dot {
                         if let Some(Tok::Sym(op)) = toks.get(i + 1) {
-                            let bit = match *op { "+=" => 1u8, "-=" => 2u8, "=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" => 4u8, _ => 0 };
+                            let bit = match *op { "+=" => 1u8, "-=" => 2u8, s if is_assign_op(s) => 4u8, _ => 0 };
                             if bit != 0 { *muts.entry((nm.clone(), None)).or_insert(0) |= bit; } }
                     } }
                 _ => {} }
@@ -1196,30 +1475,30 @@ impl<'a> LowerCtx<'a> {
             self.write_mut_target(&key.0, key.1.as_deref(), Val::Scalar(hv, eff_ty)); }
         Some(()) }
     fn parse_while_or_loop(&mut self, c: &mut Cursor<'_>, is_while: bool) -> Option<()> {
-        if !is_while || self.prog.check_reg_budget || self.loop_depth >= 2 { return None; }
+        if self.loop_depth >= 2 { return None; }
         let cond_pos = c.pos; let mut d = 0usize;
-        while let Some(t) = c.peek() { match t { Tok::Sym("{") if d == 0 => break, Tok::Sym("(" | "[") => { d += 1; c.pos += 1; } Tok::Sym(")" | "]") => { d = d.saturating_sub(1); c.pos += 1; } _ => c.pos += 1 } }
-        let body_pos = c.pos; let (muts, has_break) = Self::scan_loop_mutations(self.toks, body_pos)?; let mut pre = BTreeMap::new();
-        for key in muts.keys() {
-            let val = match (&key.1, self.vars.get(&key.0)) {
-                (None, Some(v)) => Some(v),
-                (Some(f), Some(Val::Struct(_, fs))) => fs.iter().find(|(k, _)| k == f).map(|(_, v)| v),
-                _ => None, };
-            if let Some(v) = val { if let Some(s) = scalar_id(v) { pre.insert(key.clone(), s); } } }
+        if is_while { while let Some(t) = c.peek() { match t {
+            Tok::Sym("{") if d == 0 => break, Tok::Sym("(" | "[") => { d += 1; c.pos += 1; }
+            Tok::Sym(")" | "]") => { d = d.saturating_sub(1); c.pos += 1; } _ => c.pos += 1 } } }
+        let body_pos = c.pos; let (muts, has_break) = Self::scan_loop_mutations(self.toks, body_pos)?;
+        let pre = self.collect_loop_pre(&muts);
         let cond_toks = self.toks.get(cond_pos..body_pos).unwrap_or(&[]); let (mut len_vars, mut sq_doms) = (BTreeSet::new(), BTreeMap::new());
-        if cond_toks.iter().any(|t| matches!(t, Tok::Ident(w) if w == "len")) {
+        if is_while && cond_toks.iter().any(|t| matches!(t, Tok::Ident(w) if w == "len")) {
             for (k, &(pid, ty)) in &pre { if k.1.is_none() && ty.is_none() && self.const_of(pid).is_some_and(|v| v >= 0) && cond_toks.iter().any(|t| matches!(t, Tok::Ident(w) if w == &k.0)) { len_vars.insert(k.0.clone()); } } }
-        if let [Tok::Ident(dv_n), Tok::Sym("*"), Tok::Ident(d2), Tok::Sym("<=" | "<"), Tok::Ident(vn)] = cond_toks {
+        if is_while { if let [Tok::Ident(dv_n), Tok::Sym("*"), Tok::Ident(d2),
+            Tok::Sym("<=" | "<"), Tok::Ident(vn)] = cond_toks {
             if dv_n == d2 && muts.get(&(dv_n.clone(), None)) == Some(&1) && !muts.contains_key(&(vn.clone(), None)) {
                 if let (Some(&(pre_d, dty)), Some((v_id, _))) = (pre.get(&(dv_n.clone(), None)), self.vars.get(vn).and_then(scalar_id)) {
-                    let (mut step, mut ok, mut bi, mut bd) = (0i64, true, body_pos.saturating_add(1), 1usize);
-                    while let Some(t) = self.toks.get(bi) {
+                    let mut step: i64 = 0;
+                    let mut ok = true;
+                    let mut bd: usize = 1;
+                    let scan_toks = self.toks.get(body_pos.saturating_add(1)..).unwrap_or(&[]);
+                    for (bi, t) in scan_toks.iter().enumerate() {
                         match t {
                             Tok::Sym("{") => bd = bd.saturating_add(1), Tok::Sym("}") => { bd = bd.saturating_sub(1); if bd == 0 { break; } }
-                            Tok::Ident(nm) if nm == dv_n && matches!(self.toks.get(bi.saturating_add(1)), Some(Tok::Sym("+="))) => {
-                                if let Some(&Tok::Int(k, _)) = self.toks.get(bi.saturating_add(2)) { if k > 0 { step = step.saturating_add(k); } else { ok = false; } } else { ok = false; } }
-                            _ => {} }
-                        bi = bi.saturating_add(1); }
+                            Tok::Ident(nm) if nm == dv_n && matches!(scan_toks.get(bi.saturating_add(1)), Some(Tok::Sym("+="))) => {
+                                if let Some(&Tok::Int(k, _)) = scan_toks.get(bi.saturating_add(2)) { if k > 0 { step = step.saturating_add(k); } else { ok = false; } } else { ok = false; } }
+                            _ => {} } }
                     if ok && step > 0 {
                         let doms = self.prog.infer_domains(&self.prog.param_domains);
                         let (dv, dd) = (doms.get(v_id).copied().unwrap_or_else(Domain::top), doms.get(pre_d).copied().unwrap_or_else(Domain::top));
@@ -1227,9 +1506,9 @@ impl<'a> LowerCtx<'a> {
                             let mut hi = (dv.hi as f64).sqrt() as i64; while (hi.saturating_add(1)).saturating_mul(hi.saturating_add(1)) <= dv.hi { hi = hi.saturating_add(1); } while hi.saturating_mul(hi) > dv.hi { hi = hi.saturating_sub(1); } let hi = hi.saturating_add(step);
                             if dd.hi <= hi && match dty { None => true, Some(t) => hi <= t.bounds().1 } { sq_doms.insert(dv_n.clone(), Domain::range(dd.lo, hi)); } }
                     } }
-            } }
+            } } }
         let (old_g, old_u, old_in) = (self.cur_guard, self.utf8.clone(), self.in_loop); self.havoc_loop_vars(&muts, &pre, &len_vars, &sq_doms)?;
-        {
+        if is_while {
             let mut cc = Cursor { toks: self.toks, pos: cond_pos }; let cond = scalar_id(&self.parse_expr_head(&mut cc)?)?.0;
             self.cur_guard = self.and_guard(self.cur_guard, (cond, true)); self.apply_utf8_guard(cond, true, 0); }
         self.loop_depth += 1; self.in_loop = true; c.pos = body_pos; let res = self.parse_block(c);
@@ -1238,6 +1517,16 @@ impl<'a> LowerCtx<'a> {
             let mut cc = Cursor { toks: self.toks, pos: cond_pos }; let cond_post = scalar_id(&self.parse_expr_head(&mut cc)?)?.0;
             self.cur_guard = self.and_guard(self.cur_guard, (cond_post, false)); self.apply_utf8_guard(cond_post, false, 0); }
         Some(()) }
+    fn store_into_buf(&mut self, bb: BufBind, c: &mut Cursor<'_>) -> Option<()> {
+        if !bb.mutable || !c.eat_sym("[") { return None; }
+        let (idx, _) = scalar_id(&self.parse_expr(c)?)?; if !c.eat_sym("]") { return None; }
+        let op = match c.next()? { Tok::Sym(s) if is_assign_op(s) => *s, _ => return None };
+        let (r, rt) = scalar_id(&self.parse_expr(c)?)?; if !c.eat_sym(";") { return None; }
+        let ri = self.buf_index(bb, idx);
+        let nv = if op == "=" { r } else {
+            let cur = self.push_g(Op::Load { buf: bb.id, idx: ri });
+            scalar_id(&self.parse_compound_rhs(op, cur, Some(bb.elem_ty), r, rt)?)?.0 };
+        let st = self.push_g(Op::Store { buf: bb.id, idx: ri, val: nv }); self.stores.push(st); Some(()) }
     fn parse_block(&mut self, c: &mut Cursor<'_>) -> Option<(Vec<Val>, Option<Val>, bool)> {
         self.with_ast_depth(|this| this.parse_block_inner(c)) }
     fn parse_block_inner(&mut self, c: &mut Cursor<'_>) -> Option<(Vec<Val>, Option<Val>, bool)> {
@@ -1253,6 +1542,16 @@ impl<'a> LowerCtx<'a> {
                 if let (Val::Scalar(id, None), Some(ht)) = (&val, hint) {
                     if self.is_async { if let Some(&Op::Param(p)) = self.prog.nodes.get(*id) { if let Some(s) = self.prog.param_domains.get_mut(usize::from(p)) { *s = ht.domain(); } } }
                     val = Val::Scalar(*id, Some(ht)); }
+                if c.eat_ident("else") {
+                    let mut pc = Cursor { toks: self.toks, pos: pat_pos };
+                    let mut tag = pc.expect_ident()?; while pc.eat_sym("::") { tag = pc.expect_ident()?; }
+                    if (tag != "Some" && tag != "Ok") || !pc.eat_sym("(") { return None; }
+                    let Val::Opt { is_some, payload } = val else { return None; };
+                    let (g0, u0, vars0) = (self.cur_guard, self.utf8.clone(), self.vars.clone());
+                    self.cur_guard = self.and_guard(g0, (is_some, false));
+                    let (_, _, else_ret) = self.parse_block(c)?; if !else_ret || !c.eat_sym(";") { return None; }
+                    (self.cur_guard, self.utf8, self.vars) = (self.and_guard(g0, (is_some, true)), u0, vars0);
+                    self.bind_pat(&mut pc, *payload)?; if !pc.eat_sym(")") { return None; } continue; }
                 if !c.eat_sym(";") { return None; }
                 let mut pc = Cursor { toks: self.toks, pos: pat_pos }; self.bind_pat(&mut pc, val)?;
             } else if matches!(c.peek(), Some(Tok::Ident(w)) if matches!(w.as_str(), "assert" | "debug_assert" | "assert_eq" | "debug_assert_eq" | "assert_ne" | "debug_assert_ne")) {
@@ -1268,16 +1567,20 @@ impl<'a> LowerCtx<'a> {
                 returned = true; let _ = c.eat_sym(";");
             } else if c.eat_ident("return") {
                 returned = true; if !c.eat_sym(";") { let rv = self.parse_expr(c)?; let _ = c.eat_sym(";"); self.record_return(rv.clone()); rets.push(rv); }
-            } else if matches!(c.peek(), Some(Tok::Ident(nm)) if matches!(self.vars.get(nm), Some(Val::Buf(_)))) && self.looks_like_store(c) {
-                let nm = c.expect_ident()?; let Some(&Val::Buf(bb)) = self.vars.get(&nm) else { return None; }; if !bb.mutable || !c.eat_sym("[") { return None; }
-                let (idx, _) = scalar_id(&self.parse_expr(c)?)?; if !c.eat_sym("]") { return None; }
-                let op = match c.next()? { Tok::Sym(s) => *s, _ => return None }; let (r, rt) = scalar_id(&self.parse_expr(c)?)?; if !c.eat_sym(";") { return None; }
-                let ri = self.buf_index(bb, idx);
-                let nv = if op == "=" { r } else { let cur = self.push_g(Op::Load { buf: bb.id, idx: ri }); scalar_id(&self.parse_compound_rhs(op, cur, Some(bb.elem_ty), r, rt)?)?.0 };
-                let st = self.push_g(Op::Store { buf: bb.id, idx: ri, val: nv }); self.stores.push(st);
-            } else if matches!(c.peek(), Some(Tok::Ident(nm)) if matches!(self.vars.get(nm), Some(Val::Struct(..)))) && matches!(c.peek_at(1), Some(Tok::Sym(".")))
-                && matches!(c.peek_at(2), Some(Tok::Ident(_))) && matches!(c.peek_at(3), Some(Tok::Sym("=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=")))
-            {
+            } else if matches!(c.peek(), Some(Tok::Ident(nm)) if matches!(self.vars.get(nm), Some(Val::Buf(_))))
+                && self.looks_like_store(c, 1) {
+                let nm = c.expect_ident()?; let Some(&Val::Buf(bb)) = self.vars.get(&nm) else { return None; };
+                self.store_into_buf(bb, c)?;
+            } else if matches!(c.peek(), Some(Tok::Ident(nm)) if matches!(self.vars.get(nm), Some(Val::Struct(..))))
+                && matches!(c.peek_at(1), Some(Tok::Sym("."))) && matches!(c.peek_at(2), Some(Tok::Ident(_)))
+                && self.looks_like_store(c, 3) {
+                let (nm, _, fld) = (c.expect_ident()?, c.next()?, c.expect_ident()?);
+                let Some(Val::Struct(_, fs)) = self.vars.get(&nm) else { return None; };
+                let Some(&Val::Buf(bb)) = fs.iter().find(|(k, _)| k == &fld).map(|(_, v)| v) else { return None; };
+                self.store_into_buf(bb, c)?;
+            } else if matches!(c.peek(), Some(Tok::Ident(nm)) if matches!(self.vars.get(nm), Some(Val::Struct(..))))
+                && matches!(c.peek_at(1), Some(Tok::Sym("."))) && matches!(c.peek_at(2), Some(Tok::Ident(_)))
+                && matches!(c.peek_at(3), Some(Tok::Sym(op)) if is_assign_op(op)) {
                 let (nm, _, fld, op) = (c.expect_ident()?, c.next()?, c.expect_ident()?, match c.next()? { Tok::Sym(s) => *s, _ => return None });
                 let (r, rt) = scalar_id(&self.parse_expr(c)?)?; if !c.eat_sym(";") { return None; }
                 let Some(Val::Struct(sn, mut fs)) = self.vars.get(&nm).cloned() else { return None; }; let (_, fv) = fs.iter_mut().find(|(k, _)| k == &fld)?; let (old, ot) = scalar_id(fv)?;
@@ -1294,10 +1597,8 @@ impl<'a> LowerCtx<'a> {
                 tail = Some(v.clone()); rets.push(v); return c.eat_sym("}").then_some((rets, tail, returned)); } }
         Some((rets, tail, returned)) } }
 fn add_struct_params(ctx: &mut LowerCtx<'_>, prefix: &str, tname: &str, mutable: bool) -> Option<(Val, StructFields)> {
-    let def = ctx.file.structs.get(tname)?; let has_buf = def.fields.iter().any(|(_, t)| matches!(t, FieldTy::Slice(_, _) | FieldTy::Str));
-    let has_opaque = def.fields.iter().any(|(_, t)| matches!(t, FieldTy::Opaque)); let has_non_scalar = def.fields.iter().any(|(_, t)| !matches!(t, FieldTy::Scalar(_)));
-    if ctx.prog.check_reg_budget && (mutable || has_non_scalar) && !ctx.is_async { return None; }
-    if (mutable || has_opaque) && !has_buf && !ctx.is_async { return None; }
+    let def = ctx.file.structs.get(tname)?;
+    let has_buf = def.fields.iter().any(|(_, t)| matches!(t, FieldTy::Slice(..) | FieldTy::Array(..) | FieldTy::Str));
     let (mut fs, mut pfs, mut buf_lens, mut usize_pids) = (Vec::with_capacity(def.fields.len()), Vec::with_capacity(def.fields.len()), Vec::new(), Vec::new());
     for (fname, fty) in &def.fields {
         let full = format!("{prefix}_{fname}");
@@ -1311,66 +1612,121 @@ fn add_struct_params(ctx: &mut LowerCtx<'_>, prefix: &str, tname: &str, mutable:
                 ctx.has_opaque = true; let reg = ctx.alloc_region();
                 let len_pid = ctx.prog.add_named_param(format!("slice_len:{full}:{}", ety.as_str()), Domain::range(0, MAX_SYM_SLICE_LEN as i64));
                 buf_lens.push(len_pid); let bid = ctx.prog.add_buf(&full, MAX_SYM_SLICE_LEN, mut_b, reg, 0, ety.domain());
-                Val::Buf(BufBind { id: bid, base_const: 0, base_node: None, len_const: MAX_SYM_SLICE_LEN, len_node: Some(len_pid), root_len: Some(len_pid), mutable: mut_b, elem_ty: ety, is_str: false }) }
+                Val::Buf(BufBind { id: bid, base_const: 0, base_node: None, len_const: MAX_SYM_SLICE_LEN, len_node: Some(len_pid), root_len: Some(len_pid), mutable: mut_b, resizable: false, elem_ty: ety, is_str: false }) }
+            FieldTy::Array(ety, len) => {
+                ctx.has_opaque = true; let reg = ctx.alloc_region();
+                let bid = ctx.prog.add_buf(&full, len, mutable, reg, 0, ety.domain());
+                Val::Buf(BufBind { id: bid, base_const: 0, base_node: None, len_const: len, len_node: None,
+                    root_len: None, mutable, resizable: false, elem_ty: ety, is_str: false }) }
             FieldTy::Str => {
                 ctx.has_opaque = true; let reg = ctx.alloc_region(); let len_pid = ctx.prog.add_named_param(format!("str_len:{full}"), Domain::range(0, MAX_SYM_SLICE_LEN as i64));
                 buf_lens.push(len_pid); let bid = ctx.prog.add_buf(&full, MAX_SYM_SLICE_LEN, false, reg, 0, ScalarTy::U8.domain());
-                Val::Buf(BufBind { id: bid, base_const: 0, base_node: None, len_const: MAX_SYM_SLICE_LEN, len_node: Some(len_pid), root_len: Some(len_pid), mutable: false, elem_ty: ScalarTy::U8, is_str: true }) }
+                Val::Buf(BufBind { id: bid, base_const: 0, base_node: None, len_const: MAX_SYM_SLICE_LEN, len_node: Some(len_pid), root_len: Some(len_pid), mutable: false, resizable: false, elem_ty: ScalarTy::U8, is_str: true }) }
             FieldTy::Opaque => { ctx.has_opaque = true; Val::Opaque }
         }; fs.push((fname.clone(), v)); }
     if buf_lens.len() == 1 {
         let bl = buf_lens[0];
         for pid in usize_pids { let le = ctx.push_g(Op::Cmp(CmpKind::Le, pid, bl)); ctx.cur_guard = ctx.and_guard(ctx.cur_guard, (le, true)); } }
     Some((Val::Struct(tname.to_string(), fs), pfs)) }
-fn add_str_param(ctx: &mut LowerCtx<'_>, pname: String, poc_name: String, ov: Option<Domain>, reg_ov: Option<(u16, usize)>, owned: bool) -> Option<()> {
-    if ctx.prog.check_reg_budget { return None; }
+fn add_dyn_buf_param(ctx: &mut LowerCtx<'_>, pname: String, poc_name: String, ety: ScalarTy, flags: (bool, bool, bool, bool), ov: Option<Domain>, reg_ov: Option<(u16, usize)>) -> Option<()> {
+    let (mutable, resizable, is_str, owned) = flags;
+    if is_str && ctx.prog.check_reg_budget { return None; }
+    if !is_str { ctx.has_opaque = true; }
     let (region, offset) = reg_ov.unwrap_or_else(|| (ctx.alloc_region(), 0)); let pidx = ctx.prog.param_domains.len();
-    let len_pid = ctx.prog.add_named_param(format!("str_len:{pname}"), ov.unwrap_or_else(|| Domain::range(0, MAX_SYM_SLICE_LEN as i64)));
-    let bid = ctx.prog.add_buf(&pname, MAX_SYM_SLICE_LEN, false, region, offset, ScalarTy::U8.domain()); ctx.poc_params.push(PocParam::Str { name: poc_name, pidx, owned });
-    ctx.vars.insert(pname, Val::Buf(BufBind { id: bid, base_const: 0, base_node: None, len_const: MAX_SYM_SLICE_LEN, len_node: Some(len_pid), root_len: Some(len_pid), mutable: false, elem_ty: ScalarTy::U8, is_str: true }));
+    let tag = if is_str { format!("str_len:{pname}") } else { format!("slice_len:{pname}:{}", ety.as_str()) };
+    let len_pid = ctx.prog.add_named_param(tag, ov.unwrap_or_else(|| Domain::range(0, MAX_SYM_SLICE_LEN as i64)));
+    let bid = ctx.prog.add_buf(&pname, MAX_SYM_SLICE_LEN, mutable, region, offset, ety.domain());
+    if mutable { ctx.mut_refs.insert(pname.clone()); }
+    ctx.poc_params.push(if is_str { PocParam::Str { name: poc_name, pidx, owned } } else { PocParam::Slice { name: poc_name, ety, pidx, mutable } });
+    ctx.vars.insert(pname, Val::Buf(BufBind { id: bid, base_const: 0, base_node: None, len_const: MAX_SYM_SLICE_LEN, len_node: Some(len_pid), root_len: Some(len_pid), mutable, resizable, elem_ty: ety, is_str }));
     Some(()) }
+fn add_str_param(ctx: &mut LowerCtx<'_>, pname: String, poc_name: String, ov: Option<Domain>, reg_ov: Option<(u16, usize)>, owned: bool) -> Option<()> {
+    add_dyn_buf_param(ctx, pname, poc_name, ScalarTy::U8, (false, false, true, owned), ov, reg_ov) }
 fn push_scalar_param(ctx: &mut LowerCtx<'_>, pname: String, poc_name: String, st: ScalarTy, dom: Domain, by_ref: bool, mutable: bool) -> Option<()> {
     let pidx = ctx.prog.param_domains.len(); let pid = ctx.prog.add_named_param(&pname, dom); if by_ref && mutable { ctx.mut_refs.insert(pname.clone()); }
     ctx.poc_params.push(PocParam::Scalar { name: poc_name, ty: st, pidx, by_ref, mutable });
     ctx.vars.insert(pname, Val::Scalar(pid, Some(st))); Some(()) }
+fn resolve_param_scalar(ctx: &LowerCtx<'_>, raw: &str) -> Option<ScalarTy> {
+    ctx.file.resolve_scalar(raw).or_else(|| (ctx.mono_mode && matches!(raw, "f32" | "f64")).then_some(ScalarTy::Flt)) }
+fn add_wrapper_buf_param(ctx: &mut LowerCtx<'_>, pname: String, poc_name: String, ety: ScalarTy, mutable: bool, resizable: bool, ov: Option<Domain>, reg_ov: Option<(u16, usize)>) -> Option<()> {
+    add_dyn_buf_param(ctx, pname, poc_name, ety, (mutable, resizable, false, false), ov, reg_ov) }
+fn parse_wrapper_elem_ty(ctx: &LowerCtx<'_>, c: &mut Cursor<'_>) -> ScalarTy {
+    if !matches!(c.peek(), Some(Tok::Sym("<"))) { return ScalarTy::U8; }
+    let start = c.pos + 1; c.skip_angles();
+    let sl = c.toks.get(start..c.pos.saturating_sub(1)).unwrap_or(&[]);
+    sl.iter().find_map(|t| if let Tok::Ident(w) = t { resolve_param_scalar(ctx, w) } else { None }).unwrap_or(ScalarTy::U8) }
 type ParamNames = (String, String, bool);
 type ParamMeta = (Option<Domain>, bool, Option<(u16, usize)>);
 fn lower_concrete_param(ctx: &mut LowerCtx<'_>, c: &mut Cursor<'_>, item: &FnItem, (pname, poc_name, bind_mut): ParamNames, (ov, is_uninit, reg_ov): ParamMeta) -> Option<()> {
     if c.eat_sym("&") {
         let mutable = c.eat_ident("mut");
+        if mutable && c.eat_sym("&") && c.eat_sym("[") {
+            let ety = c.expect_ident().and_then(|e| resolve_param_scalar(ctx, &e))?;
+            if !c.eat_sym("]") { return None; }
+            return add_wrapper_buf_param(ctx, pname, poc_name, ety, true, true, ov, reg_ov); }
         if c.eat_sym("[") {
-            let (ety, (region, offset)) = (c.expect_ident().and_then(|e| ctx.file.resolve_scalar(&e))?, reg_ov.unwrap_or_else(|| (ctx.alloc_region(), 0)));
+            let (ety, (region, offset)) = (c.expect_ident().and_then(|e| resolve_param_scalar(ctx, &e))?, reg_ov.unwrap_or_else(|| (ctx.alloc_region(), 0)));
             if c.eat_sym(";") {
                 let len_i = ctx.file.eval_const_expr(c, item.self_ty.as_deref())?.0; if len_i <= 0 || !c.eat_sym("]") { return None; }
                 let len = len_i as usize;
                 let bid = if is_uninit { ctx.prog.add_uninit_buf(&pname, len, mutable, region, offset, ov.unwrap_or_else(|| ety.domain())) } else { ctx.prog.add_buf(&pname, len, mutable, region, offset, ov.unwrap_or_else(|| ety.domain())) };
                 if mutable { ctx.mut_refs.insert(pname.clone()); }
                 ctx.poc_params.push(PocParam::Array { name: poc_name, ety, len, by_ref: true, mutable });
-                ctx.vars.insert(pname, Val::Buf(BufBind { id: bid, base_const: 0, base_node: None, len_const: len, len_node: None, root_len: None, mutable, elem_ty: ety, is_str: false })); return Some(()); }
+                ctx.vars.insert(pname, Val::Buf(BufBind { id: bid, base_const: 0, base_node: None, len_const: len, len_node: None, root_len: None, mutable, resizable: false, elem_ty: ety, is_str: false })); return Some(()); }
             if !c.eat_sym("]") { return None; }
             let spec = if mutable { format!("mut_slice_len:{pname}:{}", ety.as_str()) } else { format!("slice_len:{pname}:{}", ety.as_str()) };
             let pidx = ctx.prog.param_domains.len(); let len_pid = ctx.prog.add_named_param(spec, ov.unwrap_or_else(|| Domain::range(0, MAX_SYM_SLICE_LEN as i64)));
             let bid = if is_uninit { ctx.prog.add_uninit_buf(&pname, MAX_SYM_SLICE_LEN, mutable, region, offset, ety.domain()) } else { ctx.prog.add_buf(&pname, MAX_SYM_SLICE_LEN, mutable, region, offset, ety.domain()) };
             if mutable { ctx.mut_refs.insert(pname.clone()); }
             ctx.poc_params.push(PocParam::Slice { name: poc_name, ety, pidx, mutable });
-            ctx.vars.insert(pname, Val::Buf(BufBind { id: bid, base_const: 0, base_node: None, len_const: MAX_SYM_SLICE_LEN, len_node: Some(len_pid), root_len: Some(len_pid), mutable, elem_ty: ety, is_str: false })); return Some(()); }
+            ctx.vars.insert(pname, Val::Buf(BufBind { id: bid, base_const: 0, base_node: None, len_const: MAX_SYM_SLICE_LEN, len_node: Some(len_pid), root_len: Some(len_pid), mutable, resizable: false, elem_ty: ety, is_str: false })); return Some(()); }
         let raw_t = c.expect_ident()?;
-        if raw_t == "str" || raw_t == "String" { return add_str_param(ctx, pname, poc_name, ov, reg_ov, false); }
+        if raw_t == "str" || raw_t == "String" {
+            if mutable { let ety = ScalarTy::U8; return add_wrapper_buf_param(ctx, pname, poc_name, ety, true, true, ov, reg_ov); }
+            return add_str_param(ctx, pname, poc_name, ov, reg_ov, false); }
+        let bound_t = ctx.type_bounds.get(&raw_t).cloned();
+        let eff_t = bound_t.as_deref().unwrap_or(&raw_t);
+        if (ctx.is_async || ctx.mono_mode) && matches!(crate::mir_mono::classify_protocol_wrapper_ty(eff_t), Some(crate::mir_mono::ProtocolWrapperKind::ResizableBuffer | crate::mir_mono::ProtocolWrapperKind::BoundedArrayBuffer | crate::mir_mono::ProtocolWrapperKind::ImmutableSlice | crate::mir_mono::ProtocolWrapperKind::MutableSlice)) {
+            let ety = parse_wrapper_elem_ty(ctx, c);
+            let resiz = matches!(crate::mir_mono::classify_protocol_wrapper_ty(eff_t), Some(crate::mir_mono::ProtocolWrapperKind::ResizableBuffer | crate::mir_mono::ProtocolWrapperKind::BoundedArrayBuffer));
+            return add_wrapper_buf_param(ctx, pname, poc_name, ety, mutable, resiz, ov, reg_ov); }
         if matches!(c.peek(), Some(Tok::Sym("<"))) { c.skip_angles(); }
         let tname = ctx.resolve_ty(&raw_t).to_string();
-        if let Some(st) = ctx.file.resolve_scalar(&tname) { return push_scalar_param(ctx, pname, poc_name, st, ov.unwrap_or_else(|| st.domain()), true, mutable); }
+        if let Some(st) = resolve_param_scalar(ctx, &tname) { return push_scalar_param(ctx, pname, poc_name, st, ov.unwrap_or_else(|| st.domain()), true, mutable); }
         if let Some((sv, fields)) = add_struct_params(ctx, &pname, &tname, mutable) {
             if mutable { ctx.mut_refs.insert(pname.clone()); }
             ctx.poc_params.push(PocParam::Struct { name: poc_name, ty: tname, fields, by_ref: true, mutable }); ctx.vars.insert(pname, sv); return Some(()); }
         return None; }
     if c.eat_sym("[") {
-        let ety = c.expect_ident().and_then(|e| ctx.file.resolve_scalar(&e))?; if !c.eat_sym(";") { return None; }
+        let ety = c.expect_ident().and_then(|e| resolve_param_scalar(ctx, &e))?; if !c.eat_sym(";") { return None; }
         let len_i = ctx.file.eval_const_expr(c, item.self_ty.as_deref())?.0; if len_i <= 0 || len_i > 64 || !c.eat_sym("]") { return None; }
         let (region, offset) = reg_ov.unwrap_or_else(|| (ctx.alloc_region(), 0)); let bid = ctx.prog.add_buf(&pname, len_i as usize, bind_mut, region, offset, ov.unwrap_or_else(|| ety.domain()));
         ctx.poc_params.push(PocParam::Array { name: poc_name, ety, len: len_i as usize, by_ref: false, mutable: false });
-        ctx.vars.insert(pname, Val::Buf(BufBind { id: bid, base_const: 0, base_node: None, len_const: len_i as usize, len_node: None, root_len: None, mutable: bind_mut, elem_ty: ety, is_str: false })); return Some(()); }
+        ctx.vars.insert(pname, Val::Buf(BufBind { id: bid, base_const: 0, base_node: None, len_const: len_i as usize, len_node: None, root_len: None, mutable: bind_mut, resizable: false, elem_ty: ety, is_str: false })); return Some(()); }
+    if ctx.mono_mode && c.eat_ident("impl") {
+        let tr = c.expect_ident()?; let ety = parse_wrapper_elem_ty(ctx, c);
+        return match crate::mir_mono::classify_protocol_wrapper_ty(&tr)? {
+            crate::mir_mono::ProtocolWrapperKind::ImmutableSlice => add_wrapper_buf_param(ctx, pname, poc_name, ety, false, false, ov, reg_ov),
+            crate::mir_mono::ProtocolWrapperKind::MutableSlice => add_wrapper_buf_param(ctx, pname, poc_name, ety, true, false, ov, reg_ov),
+            crate::mir_mono::ProtocolWrapperKind::ResizableBuffer | crate::mir_mono::ProtocolWrapperKind::BoundedArrayBuffer => add_wrapper_buf_param(ctx, pname, poc_name, ety, bind_mut, true, ov, reg_ov),
+            crate::mir_mono::ProtocolWrapperKind::BoundedScalar(sty, lo, hi) => { let st = ctx.file.resolve_scalar(sty)?; push_scalar_param(ctx, pname, poc_name, st, Domain::range(lo, hi), false, false) }
+            crate::mir_mono::ProtocolWrapperKind::OpaqueTransport => { c.skip_until(",", ")", true); ctx.has_opaque = true; ctx.vars.insert(pname, Val::Opaque); Some(()) }
+        }; }
     let raw = c.expect_ident()?;
-    if raw == "String" { return add_str_param(ctx, pname, poc_name, ov, reg_ov, true); }
+    if raw == "String" {
+        if bind_mut && (ctx.is_async || ctx.mono_mode) { return add_wrapper_buf_param(ctx, pname, poc_name, ScalarTy::U8, true, true, ov, reg_ov); }
+        return add_str_param(ctx, pname, poc_name, ov, reg_ov, true); }
+    let bound_raw = ctx.type_bounds.get(&raw).cloned();
+    let eff_raw = bound_raw.as_deref().unwrap_or(&raw);
+    if (ctx.is_async || ctx.mono_mode) && matches!(crate::mir_mono::classify_protocol_wrapper_ty(eff_raw), Some(crate::mir_mono::ProtocolWrapperKind::ResizableBuffer | crate::mir_mono::ProtocolWrapperKind::BoundedArrayBuffer | crate::mir_mono::ProtocolWrapperKind::ImmutableSlice | crate::mir_mono::ProtocolWrapperKind::MutableSlice | crate::mir_mono::ProtocolWrapperKind::BoundedScalar(..))) {
+        let ety = parse_wrapper_elem_ty(ctx, c);
+        return match crate::mir_mono::classify_protocol_wrapper_ty(eff_raw)? {
+            crate::mir_mono::ProtocolWrapperKind::ImmutableSlice => add_wrapper_buf_param(ctx, pname, poc_name, ety, false, false, ov, reg_ov),
+            crate::mir_mono::ProtocolWrapperKind::MutableSlice => add_wrapper_buf_param(ctx, pname, poc_name, ety, true, false, ov, reg_ov),
+            crate::mir_mono::ProtocolWrapperKind::ResizableBuffer | crate::mir_mono::ProtocolWrapperKind::BoundedArrayBuffer => add_wrapper_buf_param(ctx, pname, poc_name, ety, bind_mut, true, ov, reg_ov),
+            crate::mir_mono::ProtocolWrapperKind::BoundedScalar(sty, lo, hi) => { let st = ctx.file.resolve_scalar(sty)?; push_scalar_param(ctx, pname, poc_name, st, ov.unwrap_or_else(|| Domain::range(lo, hi)), false, false) }
+            crate::mir_mono::ProtocolWrapperKind::OpaqueTransport => None,
+        }; }
     if raw == "Option" && c.eat_sym("<") {
         let it = ctx.file.resolve_scalar(&c.expect_ident()?)?; if !c.eat_sym(">") { return None; }
         let (is_some_idx, is_some) = (ctx.prog.param_domains.len(), ctx.prog.add_named_param(format!("{pname}_is_some"), Domain::range(0, 1)));
@@ -1379,7 +1735,7 @@ fn lower_concrete_param(ctx: &mut LowerCtx<'_>, c: &mut Cursor<'_>, item: &FnIte
         ctx.vars.insert(pname, Val::Opt { is_some, payload: Box::new(Val::Scalar(val, Some(it))) }); return Some(()); }
     if matches!(c.peek(), Some(Tok::Sym("<"))) { c.skip_angles(); }
     let tname = ctx.resolve_ty(&raw).to_string();
-    if let Some(st) = ctx.file.resolve_scalar(&tname) { return push_scalar_param(ctx, pname, poc_name, st, ov.unwrap_or_else(|| st.domain()), false, false); }
+    if let Some(st) = resolve_param_scalar(ctx, &tname) { return push_scalar_param(ctx, pname, poc_name, st, ov.unwrap_or_else(|| st.domain()), false, false); }
     if let Some((sv, fields)) = add_struct_params(ctx, &pname, &tname, false) { ctx.poc_params.push(PocParam::Struct { name: poc_name, ty: tname, fields, by_ref: false, mutable: false }); ctx.vars.insert(pname, sv); return Some(()); }
     if let Some(ed) = ctx.file.enums.get(&tname) {
         let pidx = ctx.prog.param_domains.len(); let pid = ctx.prog.add_named_param(&pname, Domain::range(0, ed.max_disc));
@@ -1392,17 +1748,17 @@ fn lower_param(ctx: &mut LowerCtx<'_>, c: &mut Cursor<'_>, item: &FnItem) -> Opt
     }
     let (is_ref_self, is_mut_self) = (c.eat_sym("&"), c.eat_ident("mut"));
     if c.eat_ident("self") {
-        let st_name = item.self_ty.as_deref()?;
-        if let Some((sv, fields)) = add_struct_params(ctx, "self", st_name, is_ref_self && is_mut_self) {
-            if is_ref_self && is_mut_self { ctx.mut_refs.insert("self".to_string()); }
-            ctx.poc_params.push(PocParam::Struct { name: "self_val".to_string(), ty: st_name.to_string(), fields, by_ref: is_ref_self, mutable: is_ref_self && is_mut_self });
-            ctx.vars.insert("self".to_string(), sv); return Some(()); }
-        if let Some(ed) = ctx.file.enums.get(st_name) {
-            if is_ref_self && is_mut_self { return None; }
-            let pidx = ctx.prog.param_domains.len(); let pid = ctx.prog.add_named_param("self", Domain::range(0, ed.max_disc));
-            ctx.poc_params.push(PocParam::Enum { name: "self_val".to_string(), ty: st_name.to_string(), pidx, by_ref: is_ref_self });
-            ctx.vars.insert("self".to_string(), Val::Scalar(pid, Some(ScalarTy::Usize))); return Some(()); }
-        if item.is_async { ctx.has_opaque = true; ctx.vars.insert("self".to_string(), Val::Opaque); return Some(()); }
+        if let Some(st_name) = item.self_ty.as_deref() {
+            if let Some((sv, fields)) = add_struct_params(ctx, "self", st_name, is_ref_self && is_mut_self) {
+                if is_ref_self && is_mut_self { ctx.mut_refs.insert("self".to_string()); }
+                ctx.poc_params.push(PocParam::Struct { name: "self_val".to_string(), ty: st_name.to_string(), fields, by_ref: is_ref_self, mutable: is_ref_self && is_mut_self });
+                ctx.vars.insert("self".to_string(), sv); return Some(()); }
+            if let Some(ed) = ctx.file.enums.get(st_name) {
+                if !(is_ref_self && is_mut_self) {
+                    let pidx = ctx.prog.param_domains.len(); let pid = ctx.prog.add_named_param("self", Domain::range(0, ed.max_disc));
+                    ctx.poc_params.push(PocParam::Enum { name: "self_val".to_string(), ty: st_name.to_string(), pidx, by_ref: is_ref_self });
+                    ctx.vars.insert("self".to_string(), Val::Scalar(pid, Some(ScalarTy::Usize))); return Some(()); } } }
+        if item.is_async || ctx.mono_mode { ctx.has_opaque = true; ctx.vars.insert("self".to_string(), Val::Opaque); return Some(()); }
         return None; }
     if is_ref_self { return None; }
     let (bind_mut, pname) = (is_mut_self, c.expect_ident()?); if !c.eat_sym(":") { return None; }
@@ -1411,7 +1767,7 @@ fn lower_param(ctx: &mut LowerCtx<'_>, c: &mut Cursor<'_>, item: &FnItem) -> Opt
     let is_uninit = pu || pm.uninit.contains(&pname) || item.meta.uninit.contains(&pname);
     let reg_ov = pr.or_else(|| pm.regions.get(&pname).copied()).or_else(|| item.meta.regions.get(&pname).copied());
     if lower_concrete_param(ctx, c, item, (pname.clone(), poc_name, bind_mut), (ov, is_uninit, reg_ov)).is_some() { return Some(()); }
-    if item.is_async { c.pos = ty_pos; c.skip_until(",", ")", true); ctx.has_opaque = true; if pname != "_" { ctx.vars.insert(pname, Val::Opaque); } return Some(()); }
+    if item.is_async || ctx.mono_mode { c.pos = ty_pos; c.skip_until(",", ")", true); ctx.has_opaque = true; if pname != "_" { ctx.vars.insert(pname, Val::Opaque); } return Some(()); }
     None }
 fn eat_bracket_ret(c: &mut Cursor<'_>, idx: &FileIndex, self_ty: Option<&str>) -> Option<()> { idx.resolve_scalar(&c.expect_ident()?)?; if c.eat_sym(";") { let _ = idx.eval_const_expr(c, self_ty)?; } c.eat_sym("]").then_some(()) }
 fn validate_ret_ty(c: &mut Cursor<'_>, idx: &FileIndex, self_ty: Option<&str>) -> Option<bool> {
@@ -1436,23 +1792,104 @@ fn validate_ret_ty(c: &mut Cursor<'_>, idx: &FileIndex, self_ty: Option<&str>) -
         else { if matches!(c.peek(), Some(Tok::Sym("<"))) { c.skip_angles(); } let rn = if nm == "Self" { self_ty? } else { nm.as_str() }; if rn != "str" && rn != "String" && idx.resolve_scalar(rn).is_none() && !idx.structs.contains_key(rn) && !idx.enums.contains_key(rn) { return None; } false }
     }; if c.eat_ident("where") { c.skip_until("{", ";", false); }
     matches!(c.peek(), Some(Tok::Sym("{"))).then_some(ret_opt) }
-fn lower_fn_item(item: &FnItem, file: &FileIndex, toks: &[Tok], inlined: &mut BTreeSet<String>, opts: RustFeOptions) -> Option<LoweredFn> {
-    if item.is_unsafe || (item.vis == 0 && item.in_generic_impl && !item.is_async) { return None; }
+fn validate_ret_ty_mono(c: &mut Cursor<'_>) -> Option<bool> {
+    let mut ret_opt = false;
+    if c.eat_sym("->") {
+        let save = c.pos;
+        if let Some(Tok::Ident(first)) = c.peek() {
+            let mut nm = first.clone(); c.pos += 1;
+            while c.eat_sym("::") { if let Some(id) = c.expect_ident() { nm = id; } else { break; } }
+            if matches!(nm.as_str(), "Option" | "Result" | "Poll") { ret_opt = true; } }
+        c.pos = save;
+        let (mut dp, mut db, mut da) = (0usize, 0usize, 0usize);
+        while let Some(t) = c.peek() {
+            match t {
+                Tok::Sym("(") => { dp += 1; c.pos += 1; } Tok::Sym(")") => { dp = dp.saturating_sub(1); c.pos += 1; }
+                Tok::Sym("[") => { db += 1; c.pos += 1; } Tok::Sym("]") => { db = db.saturating_sub(1); c.pos += 1; }
+                Tok::Sym("<") => { da += 1; c.pos += 1; } Tok::Sym(">") => { da = da.saturating_sub(1); c.pos += 1; }
+                Tok::Sym(">>") => { da = da.saturating_sub(2); c.pos += 1; }
+                Tok::Ident(w) if w == "where" && dp == 0 && db == 0 && da == 0 => break,
+                Tok::Sym("{" | ";") if dp == 0 && db == 0 && da == 0 => break,
+                _ => c.pos += 1, } } }
+    if c.eat_ident("where") { c.skip_until("{", ";", false); }
+    matches!(c.peek(), Some(Tok::Sym("{"))).then_some(ret_opt) }
+type MonoGenInfo = (Vec<(String, ScalarTy, Option<i64>)>, BTreeMap<String, String>);
+fn collect_mono_generics(toks: &[Tok], sig_pos: usize, body_start: usize, fidx: &FileIndex) -> MonoGenInfo {
+    let (mut consts, mut bounds) = (Vec::new(), BTreeMap::new());
+    let parse_bound_seg = |seg: &[Tok], consts: &mut Vec<(String, ScalarTy, Option<i64>)>, bounds: &mut BTreeMap<String, String>| {
+        if let [Tok::Ident(kw), Tok::Ident(nm), Tok::Sym(":"), rest @ ..] = seg {
+            if kw == "const" {
+                if let Some(Tok::Ident(tn)) = rest.first() {
+                    if let Some(st) = fidx.resolve_scalar(tn) {
+                        let def = rest.iter().position(|t| matches!(t, Tok::Sym("="))).and_then(|eq| match rest.get(eq + 1) {
+                            Some(Tok::Int(v, _)) => Some(*v),
+                            Some(Tok::Ident(b)) if b == "true" || b == "false" => Some(i64::from(b == "true")),
+                            _ => None,
+                        }).or_else(|| (st != ScalarTy::Bool).then(|| crate::mir_mono::resolve_const_generic_default(tn, None)).flatten());
+                        consts.push((nm.clone(), st, def)); } }
+                return; } }
+        if let Some(cp) = seg.iter().position(|t| matches!(t, Tok::Sym(":"))) {
+            if let Some(Tok::Ident(tp)) = seg.get(..cp).and_then(|l| l.last()) {
+                for t in seg.get(cp + 1..).unwrap_or(&[]) {
+                    if let Tok::Ident(tr) = t {
+                        if crate::mir_mono::classify_protocol_wrapper_ty(tr).is_some() {
+                            bounds.insert(tp.clone(), tr.clone()); break; } } } } } };
+    if matches!(toks.get(sig_pos), Some(Tok::Sym("<"))) {
+        let gend = skip_bal(toks, sig_pos, body_start.min(toks.len()), "<", ">");
+        for seg in split_top_commas(toks.get(sig_pos + 1..gend.saturating_sub(1)).unwrap_or(&[]), true) {
+            parse_bound_seg(seg, &mut consts, &mut bounds); } }
+    let (mut i, lim, mut d) = (sig_pos, body_start.min(toks.len()), 0usize);
+    while i < lim {
+        match toks.get(i) {
+            Some(Tok::Sym("(" | "[" | "<")) => d += 1, Some(Tok::Sym(")" | "]" | ">")) => d = d.saturating_sub(1),
+            Some(Tok::Sym(">>")) => d = d.saturating_sub(2),
+            Some(Tok::Ident(w)) if w == "where" && d == 0 => {
+                for seg in split_top_commas(toks.get(i + 1..lim.saturating_sub(1)).unwrap_or(&[]), true) {
+                    parse_bound_seg(seg, &mut consts, &mut bounds); }
+                break; }
+            _ => {} }
+        i += 1; }
+    (consts, bounds) }
+fn lower_fn_item(item: &FnItem, file: &FileIndex, toks: &[Tok], summaries: &FnSummaries,
+    inlined: &mut BTreeSet<String>, opts: RustFeOptions) -> Option<LoweredFn> {
+    lower_fn_item_ext(item, file, toks, summaries, inlined, opts, false) }
+fn lower_fn_item_ext(item: &FnItem, file: &FileIndex, toks: &[Tok], summaries: &FnSummaries,
+    inlined: &mut BTreeSet<String>, opts: RustFeOptions, mono_mode: bool) -> Option<LoweredFn> {
+    if item.is_unsafe || (!mono_mode && item.vis == 0 && item.in_generic_impl && !item.is_async) { return None; }
     let (mut c, mut has_opaque) = (Cursor { toks, pos: item.sig_pos }, false);
-    if !c.eat_empty_generics() { if !item.is_async { return None; } c.pos = item.sig_pos; c.skip_angles(); has_opaque = true; }
+    let (const_gens, type_bounds) = if mono_mode { collect_mono_generics(toks, item.sig_pos, item.body.0, file) } else { (Vec::new(), BTreeMap::new()) };
+    if !c.eat_empty_generics() { if !item.is_async && !mono_mode { return None; } c.pos = item.sig_pos; c.skip_angles(); has_opaque = true; }
     if !c.eat_sym("(") { return None; }
     let mut prog = Program::new(&item.name); prog.simd_lanes = 1; prog.check_reg_budget = opts.enforce_reg_budget;
+    let mut vars = BTreeMap::new();
+    for (cnm, cty, cdef) in const_gens {
+        let nid = match cdef {
+            Some(v) => prog.push(Op::Const(v)),
+            None => prog.add_named_param(&cnm, Domain::range(0, 1)),
+        };
+        vars.insert(cnm, Val::Scalar(nid, Some(cty))); }
     let mut ctx = LowerCtx {
-        prog, poc_params: Vec::new(), vars: BTreeMap::new(), mut_refs: BTreeSet::new(), stores: Vec::new(), cur_guard: None, early_rets: Vec::new(), file, toks,
+        prog, poc_params: Vec::new(), vars, type_bounds, mut_refs: BTreeSet::new(), stores: Vec::new(),
+        cur_guard: None, early_rets: Vec::new(), file, toks, summaries,
         depth: 0, ast_depth: 0, loop_depth: 0, in_loop: false, inlined_fns: inlined, next_region: 1, self_ty: item.self_ty.clone(), no_struct_lit: false, returns_opt: false,
-        is_async: item.is_async, has_opaque, utf8: Utf8State::default(),
+        is_async: item.is_async, mono_mode, has_opaque, utf8: Utf8State::default(),
     }; while !c.eat_sym(")") { lower_param(&mut ctx, &mut c, item)?; let _ = c.eat_sym(","); }
-    ctx.returns_opt = validate_ret_ty(&mut c, file, item.self_ty.as_deref())?; let (rets, tail, _) = ctx.parse_block(&mut c)?; let mut final_val = tail.or_else(|| rets.into_iter().next());
+    let init_g = ctx.cur_guard; ctx.returns_opt = if mono_mode { validate_ret_ty_mono(&mut c)? } else { validate_ret_ty(&mut c, file, item.self_ty.as_deref())? };
+    let (rets, tail, _) = ctx.parse_block(&mut c)?; let mut final_val = tail.or_else(|| rets.into_iter().next());
     for (cond, ev) in std::mem::take(&mut ctx.early_rets).into_iter().rev() {
         final_val = Some(match final_val {
             Some(cur) if ctx.is_const_zero_opt(&cur) && matches!(ev, Val::Opt { .. }) => { let nc = ctx.mk_bool(cond, false); ctx.merge_val(nc, cur, ev, None)? }
             Some(cur) => ctx.merge_val(cond, ev, cur, None)?, None => ev,
         }); }
+    let ret_d = item.meta.domains.get("ret").or_else(|| item.meta.domains.get("return")).copied();
+    if let (Some(rd), Some(fv)) = (ret_d, &final_val) {
+        ctx.cur_guard = init_g;
+        match fv {
+            &Val::Scalar(v, _) => { let ok = ctx.in_bounds(v, rd.lo, rd.hi, true); ctx.push_g(Op::PanicIfZero(ok, 3)); }
+            Val::Opt { is_some, payload } => if let Val::Scalar(v, _) = payload.as_ref() {
+                ctx.cur_guard = ctx.and_guard(init_g, (*is_some, true));
+                let ok = ctx.in_bounds(*v, rd.lo, rd.hi, true); ctx.push_g(Op::PanicIfZero(ok, 3)); }
+            _ => {} } }
     if let Some(fv) = final_val { let mut flat = Vec::new(); LowerCtx::flatten_val(&fv, &mut flat); for r in flat { ctx.prog.add_output(r); } }
     for s in ctx.stores { if !ctx.prog.outputs.contains(&s) { ctx.prog.add_output(s); } }
     Some(LoweredFn { prog: ctx.prog, params: ctx.poc_params, is_async: ctx.is_async, has_opaque: ctx.has_opaque }) }
@@ -1478,6 +1915,10 @@ fn render_poc_test(lf: &LoweredFn, file: &FileIndex, ce: &Counterexample) -> Str
     else { out.push_str(&format!("    let _ = {call};\n}}\n")); }
     out }
 fn extract_poc(lf: &LoweredFn, file: &FileIndex, error: &VerifyError, cfg: RefineConfig) -> Option<String> {
+    if let VerifyError::RegisterSpill { profile, peak_gprs, max_gprs, peak_vecs, max_vecs } = error {
+        let p = prescribe_register_spill(*profile, *peak_gprs, *max_gprs, *peak_vecs, *max_vecs);
+        return Some(format!("// {p}"));
+    }
     if lf.has_opaque { return None; }
     let ce = match error {
         VerifyError::CounterexampleFound { node, fault, inputs } => Counterexample { inputs: inputs.clone(), node: *node, fault: *fault },
@@ -1869,9 +2310,10 @@ impl WitnessLattice {
             [Tok::Ident(rn), Tok::Sym("."), Tok::Ident(s), Tok::Sym("+"), Tok::Ident(rel)] if s == "start" => if let Some(r) = self.safe_ranges.get(rn).cloned() {
                 if self.safe_for.get(&r).is_some_and(|sf| sf.contains(rel)) { let pk = self.safe_plus.get(&r).and_then(|m| m.get(rel)).and_then(|ks| ks.iter().next().copied()); self.mark_safe(&r, dst, pk, None); } },
             _ => {} } }
-    fn audit_expr(&mut self, sl: &[Tok], uc: Utf8Ctx<'_>, calls: &mut Option<&mut Vec<Utf8CallWitness>>) -> Result<(), VerifyError> {
+    fn with_audit_depth(&mut self, f: impl FnOnce(&mut Self) -> Result<(), VerifyError>) -> Result<(), VerifyError> {
         if self.depth >= MAX_AST_DEPTH { return Err(VerifyError::Utf8CharBoundary { detail: "exceeded maximum AST nesting depth".into() }); }
-        self.depth += 1; let r = self.audit_expr_inner(sl, uc, calls); self.depth -= 1; r }
+        self.depth += 1; let r = f(self); self.depth -= 1; r }
+    fn audit_expr(&mut self, sl: &[Tok], uc: Utf8Ctx<'_>, calls: &mut Option<&mut Vec<Utf8CallWitness>>) -> Result<(), VerifyError> { self.with_audit_depth(|s| s.audit_expr_inner(sl, uc, calls)) }
     fn audit_expr_inner(&mut self, sl: &[Tok], uc: Utf8Ctx<'_>, calls: &mut Option<&mut Vec<Utf8CallWitness>>) -> Result<(), VerifyError> {
         let sl = strip_parens(sl);
         if let Some(p) = find_top_sym(sl, "&&") {
@@ -1914,9 +2356,7 @@ impl WitnessLattice {
                 } }
             i += 1; }
         Ok(()) }
-    fn audit_block(&mut self, sl: &[Tok], uc: Utf8Ctx<'_>, calls: &mut Option<&mut Vec<Utf8CallWitness>>) -> Result<(), VerifyError> {
-        if self.depth >= MAX_AST_DEPTH { return Err(VerifyError::Utf8CharBoundary { detail: "exceeded maximum AST nesting depth".into() }); }
-        self.depth += 1; let r = self.audit_block_inner(sl, uc, calls); self.depth -= 1; r }
+    fn audit_block(&mut self, sl: &[Tok], uc: Utf8Ctx<'_>, calls: &mut Option<&mut Vec<Utf8CallWitness>>) -> Result<(), VerifyError> { self.with_audit_depth(|s| s.audit_block_inner(sl, uc, calls)) }
     fn audit_block_inner(&mut self, sl: &[Tok], uc: Utf8Ctx<'_>, calls: &mut Option<&mut Vec<Utf8CallWitness>>) -> Result<(), VerifyError> {
         let diverges = |b: &[Tok]| split_stmts(b).last().is_some_and(|s| matches!(s.first(), Some(Tok::Ident(w)) if matches!(w.as_str(), "return" | "break" | "continue" | "panic" | "unreachable")));
         for st in split_stmts(sl) {
@@ -2010,29 +2450,97 @@ fn run_utf8_audit(item: &FnItem, file: &FileIndex, toks: &[Tok], preds: &BTreeSe
     lat.audit_block(body, Utf8Ctx { file, preds, morphs }, &mut calls).err() }
 pub(crate) fn audit_utf8_item(item: &FnItem, file: &FileIndex, toks: &[Tok], preds: &BTreeSet<String>, morphs: &BTreeMap<String, BoundaryMorphism>, init: &Utf8ParamInit) -> Option<VerifyError> { run_utf8_audit(item, file, toks, preds, morphs, init, None) }
 pub(crate) fn collect_utf8_call_witnesses(item: &FnItem, file: &FileIndex, toks: &[Tok], preds: &BTreeSet<String>, morphs: &BTreeMap<String, BoundaryMorphism>, init: &Utf8ParamInit) -> Vec<Utf8CallWitness> { let mut out = Vec::new(); if run_utf8_audit(item, file, toks, preds, morphs, init, Some(&mut out)).is_some() { out.clear(); } out }
+fn summarize_fn_item(item: &FnItem, fidx: &FileIndex, toks: &[Tok]) -> Option<FnSummary> {
+    let mut c = Cursor { toks, pos: item.sig_pos };
+    if item.is_unsafe || !c.eat_empty_generics() || !c.eat_sym("(") { return None; }
+    let (mut pdoms, mut mut_params, mut is_method, mut pi) = (Vec::new(), 0u64, false, 0usize);
+    while !c.eat_sym(")") {
+        let mut pm = FnMeta::default();
+        while let Some(Tok::Doc(l)) = c.peek() { parse_doc_meta(l, &mut pm); c.pos += 1; }
+        while matches!(c.peek(), Some(Tok::Sym("#"))) { let _ = c.parse_attr(&mut pm); }
+        let (is_ref, is_mut) = (c.eat_sym("&"), c.eat_ident("mut"));
+        if c.eat_ident("self") {
+            if pi == 0 { is_method = true; }
+            if is_ref && is_mut && pi < 64 { mut_params |= 1u64 << pi; }
+            pdoms.push(None); pi += 1; let _ = c.eat_sym(","); continue; }
+        if is_ref { return None; }
+        let pname = c.expect_ident()?; if !c.eat_sym(":") { return None; }
+        if matches!(c.peek(), Some(Tok::Sym("&"))) && matches!(c.peek_at(1), Some(Tok::Ident(w)) if w == "mut")
+            && pi < 64 { mut_params |= 1u64 << pi; }
+        c.skip_until(",", ")", true);
+        pdoms.push(pm.domains.get(&pname).copied().or_else(|| item.meta.domains.get(&pname).copied()));
+        pi += 1; let _ = c.eat_sym(","); }
+    let ret_dom = item.meta.domains.get("ret").or_else(|| item.meta.domains.get("return")).copied();
+    let ret = if !c.eat_sym("->") { SummaryRet::Unit }
+    else if c.eat_sym("(") { if c.eat_sym(")") { SummaryRet::Unit } else { return None; } }
+    else {
+        let mut nm = c.expect_ident()?; while c.eat_sym("::") { nm = c.expect_ident()?; }
+        if (nm == "Option" || nm == "Result") && c.eat_sym("<") {
+            let inner = if let Some(Tok::Ident(s)) = c.peek() {
+                fidx.resolve_scalar(if s == "Self" { item.self_ty.as_deref().unwrap_or(s) } else { s })
+            } else { None };
+            SummaryRet::Opt(inner, inner.and(ret_dom))
+        } else {
+            if matches!(c.peek(), Some(Tok::Sym("<"))) { c.skip_angles(); }
+            let rn = if nm == "Self" { item.self_ty.as_deref()? } else { nm.as_str() };
+            if let Some(st) = fidx.resolve_scalar(rn) { SummaryRet::Scalar(st, ret_dom) }
+            else if let Some(ed) = fidx.enums.get(rn) {
+                SummaryRet::Scalar(ScalarTy::Usize, Some(Domain::range(0, ed.max_disc))) }
+            else if fidx.structs.contains_key(rn) { SummaryRet::Struct(rn.to_string()) } else { return None; } } };
+    Some(FnSummary { param_domains: pdoms, mut_params, ret, is_method }) }
+fn collect_fn_summaries(fidxs: &[FileIndex], all_toks: &[Vec<Tok>]) -> FnSummaries {
+    let mut out: FnSummaries = BTreeMap::new();
+    for (fidx, toks) in fidxs.iter().zip(all_toks) {
+        for item in &fidx.fns {
+            if item.in_mod || item.is_test || is_intrinsic(&item.name) { continue; }
+            let sum = summarize_fn_item(item, fidx, toks);
+            out.entry(item.name.clone()).and_modify(|v| *v = None).or_insert(sum); } }
+    out }
 fn parse_rust_with_poc_params(src: &str, opts: RustFeOptions) -> ParsedPocEntries {
-    let (toks, mut entries, mut skipped_raw, mut inlined) = (tokenize_rust(src), Vec::new(), Vec::new(), BTreeSet::new()); let file = scan_file(&toks);
+    let (toks, mut entries, mut skipped_raw, mut inlined) = (tokenize_rust(src), vec![], vec![], BTreeSet::new());
+    let file = scan_file(&toks);
+    let sums = collect_fn_summaries(std::slice::from_ref(&file), std::slice::from_ref(&toks));
     for item in &file.fns {
         if item.in_mod || is_intrinsic(&item.name) || (opts.skip_cfg_test && item.is_test) { continue; }
-        if let Some(p) = lower_fn_item(item, &file, &toks, &mut inlined, opts) { entries.push(p); } else { skipped_raw.push(item.name.clone()); } }
+        if let Some(p) = lower_fn_item(item, &file, &toks, &sums, &mut inlined, opts) { entries.push(p); }
+        else { skipped_raw.push(item.name.clone()); } }
     (file, entries, skipped_raw.into_iter().filter(|n| !inlined.contains(n)).collect()) }
 /// Parse Safe-Rust functions from raw `.rs` source into `Program` IR using explicit `RustFeOptions`.
 #[must_use] pub fn parse_rust_programs_with_opts(src: &str, opts: RustFeOptions) -> ParsedRustUnit {
     let (_, entries, skipped_non_kernel_fns) = parse_rust_with_poc_params(src, opts); ParsedRustUnit { programs: entries.into_iter().map(|lf| lf.prog).collect(), skipped_non_kernel_fns } }
 /// Parse Safe-Rust functions from raw `.rs` source into `Program` IR with default kernel options.
 #[must_use] pub fn parse_rust_programs(src: &str) -> ParsedRustUnit { parse_rust_programs_with_opts(src, RustFeOptions::default()) }
-fn verify_rust_unit_toks(ridx: usize, file: &str, fidx: &FileIndex, toks: &[Tok], run: (ArchProfile, RefineConfig, RustFeOptions), utf8: (&BTreeSet<String>, &BTreeMap<String, BoundaryMorphism>)) -> (RustProofReport, Vec<(usize, usize, LoweredFn)>, Vec<Utf8Pending>) {
-    let ((profile, cfg, opts), (preds, morphs)) = (run, utf8); let (mut entries, mut skipped_raw, mut inlined) = (Vec::new(), Vec::new(), BTreeSet::new());
-    for item in &fidx.fns {
+fn verify_rust_unit_toks_ext(
+    ridx: usize, file: &str, fidx: &FileIndex, toks: &[Tok], run: (ArchProfile, RefineConfig, RustFeOptions),
+    utf8: (&BTreeSet<String>, &BTreeMap<String, BoundaryMorphism>, &FnSummaries), mono_mode: bool,
+) -> (RustProofReport, Vec<(usize, usize, LoweredFn)>, Vec<Utf8Pending>) {
+    let ((profile, cfg, opts), (preds, morphs, sums)) = (run, utf8);
+    let (mut entries, mut skipped_raw, mut inlined) = (Vec::new(), Vec::new(), BTreeSet::new());
+    for (item_idx, item) in fidx.fns.iter().enumerate() {
         if item.in_mod || is_intrinsic(&item.name) || (opts.skip_cfg_test && item.is_test) { continue; }
-        if let Some(p) = lower_fn_item(item, fidx, toks, &mut inlined, opts) { entries.push(p); } else { skipped_raw.push(item.name.clone()); } }
+        let lowered = lower_fn_item_ext(item, fidx, toks, sums, &mut inlined, opts, false)
+            .map(|p| (item_idx, false, p))
+            .or_else(|| mono_mode.then(|| lower_fn_item_ext(item, fidx, toks, sums, &mut inlined, opts, true).map(|p| (item_idx, true, p))).flatten());
+        if let Some(p) = lowered { entries.push(p); }
+        else { skipped_raw.push(item.name.clone()); } }
     let skipped_non_kernel_fns: Vec<String> = skipped_raw.into_iter().filter(|n| !inlined.contains(n)).collect();
     let (mut proven, mut failed, mut failed_lf, mut utf8_pend) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    for lf in entries {
+    for (item_idx, used_mono, lf) in entries {
         let name = lf.prog.name.clone();
         match verify_program(&lf.prog, profile, cfg) {
             Ok(rep) => proven.push((name, rep)),
             Err(error) => {
+                if mono_mode && !used_mono && matches!(error, VerifyError::RegisterSpill { .. }) {
+                    let mut retry_inlined = BTreeSet::new();
+                    if let Some(mlf) = fidx.fns.get(item_idx)
+                        .and_then(|it| lower_fn_item_ext(it, fidx, toks, sums, &mut retry_inlined, opts, true))
+                    {
+                        if let Ok(rep) = verify_program(&mlf.prog, profile, cfg) {
+                            proven.push((name, rep));
+                            continue;
+                        }
+                    }
+                }
                 let poc_test = extract_poc(&lf, fidx, &error, cfg); failed_lf.push((ridx, failed.len(), lf));
                 failed.push(RustFnFailure { fn_name: name, error, poc_test, entrypoint_trace: None }); }
         } }
@@ -2045,33 +2553,48 @@ fn verify_rust_unit_toks(ridx: usize, file: &str, fidx: &FileIndex, toks: &[Tok]
                 failed.push(RustFnFailure { fn_name: item.name.clone(), error: err, poc_test: None, entrypoint_trace: None }); }
         } }
     (RustProofReport { file: file.to_string(), proven, failed, suppressed_guarded: Vec::new(), skipped_non_kernel_fns }, failed_lf, utf8_pend) }
-/// Parse and formally verify every supported function in a raw `.rs` source string using explicit `RustFeOptions`.
-#[must_use] pub fn verify_rust_functions_with_opts(file: &str, src: &str, profile: ArchProfile, cfg: RefineConfig, opts: RustFeOptions) -> RustProofReport {
+fn verify_rust_unit_toks(
+    ridx: usize, file: &str, fidx: &FileIndex, toks: &[Tok], run: (ArchProfile, RefineConfig, RustFeOptions),
+    utf8: (&BTreeSet<String>, &BTreeMap<String, BoundaryMorphism>, &FnSummaries),
+) -> (RustProofReport, Vec<(usize, usize, LoweredFn)>, Vec<Utf8Pending>) {
+    verify_rust_unit_toks_ext(ridx, file, fidx, toks, run, utf8, false) }
+fn verify_rust_source_impl(file: &str, src: &str, profile: ArchProfile, cfg: RefineConfig, opts: RustFeOptions, mono: bool) -> RustProofReport {
     let mut all_toks = vec![tokenize_rust(src)]; let fidxs = vec![all_toks.first().map_or_else(FileIndex::default, |t| scan_file(t))];
     let (Some(t0), Some(f0)) = (all_toks.first(), fidxs.first()) else { return RustProofReport { file: file.to_string(), proven: Vec::new(), failed: Vec::new(), suppressed_guarded: Vec::new(), skipped_non_kernel_fns: Vec::new() }; };
     let mut preds = BTreeSet::new(); if !opts.enforce_reg_budget { collect_ascii_byte_preds(f0, t0, &mut preds); }
     let morphs = if !opts.enforce_reg_budget { collect_boundary_morphisms(&fidxs, &all_toks, &preds) } else { BTreeMap::new() };
-    let (mut rep, fl, utf8_pend) = verify_rust_unit_toks(0, file, f0, t0, (profile, cfg, opts), (&preds, &morphs));
+    let sums = collect_fn_summaries(&fidxs, &all_toks); let run = (profile, cfg, opts);
+    let (mut rep, fl, utf8_pend) = verify_rust_unit_toks_ext(0, file, f0, t0, run, (&preds, &morphs, &sums), mono);
     if opts.interprocedural_reachability && (!fl.is_empty() || !utf8_pend.is_empty()) {
         crate::callgraph::apply_interprocedural_reachability(
             crate::callgraph::CgAuditCtx { dir: None, files: &[], fidxs: &fidxs, failed_lowered: &fl, utf8_pending: &utf8_pend, preds: &preds, morphs: &morphs, skip: &[], skip_cfg_test: opts.skip_cfg_test, profile, cfg },
             &mut all_toks, std::slice::from_mut(&mut rep),); }
     rep }
+/// Parse and formally verify every supported function in a raw `.rs` source string using Stage I monomorphized lowering.
+#[must_use] pub fn verify_rust_functions_mono(file: &str, src: &str, profile: ArchProfile, cfg: RefineConfig, opts: RustFeOptions) -> RustProofReport {
+    verify_rust_source_impl(file, src, profile, cfg, opts, true) }
+/// Parse and formally verify every supported function in a raw `.rs` source string using explicit `RustFeOptions`.
+#[must_use] pub fn verify_rust_functions_with_opts(file: &str, src: &str, profile: ArchProfile, cfg: RefineConfig, opts: RustFeOptions) -> RustProofReport {
+    verify_rust_source_impl(file, src, profile, cfg, opts, false) }
 /// Parse and formally verify every supported function in a raw `.rs` source string.
 #[must_use] pub fn verify_rust_functions(file: &str, src: &str, profile: ArchProfile, cfg: RefineConfig) -> RustProofReport { verify_rust_functions_with_opts(file, src, profile, cfg, RustFeOptions::default()) }
 /// Parse and verify all supported functions across a `.rs` file or crate directory using explicit `RustFeOptions`.
 pub fn verify_crate_functions_with_opts(dir: &Path, profile: ArchProfile, cfg: RefineConfig, skip: &[String], opts: RustFeOptions) -> Result<Vec<RustProofReport>, VerifyError> {
     let mut files = Vec::new(); crate::lint_rs::collect_rs_files_opts(dir, skip, opts.skip_cfg_test, &mut files)?; files.sort();
+    let scanned = crate::common::parallel_map_indexed(&files, |_, p| {
+        let src = std::fs::read_to_string(p).map_err(|e| VerifyError::Io(format!("{}: {e}", p.display())))?;
+        let toks = tokenize_rust(&src); let fidx = scan_file(&toks);
+        let mut p_loc = BTreeSet::new(); if !opts.enforce_reg_budget { collect_ascii_byte_preds(&fidx, &toks, &mut p_loc); }
+        Ok::<_, VerifyError>((toks, fidx, p_loc)) });
     let (mut all_toks, mut fidxs, mut preds) = (Vec::with_capacity(files.len()), Vec::with_capacity(files.len()), BTreeSet::new());
-    for p in &files {
-        let src = std::fs::read_to_string(p).map_err(|e| VerifyError::Io(format!("{}: {e}", p.display())))?; let toks = tokenize_rust(&src); let fidx = scan_file(&toks);
-        if !opts.enforce_reg_budget { collect_ascii_byte_preds(&fidx, &toks, &mut preds); }
-        all_toks.push(toks); fidxs.push(fidx); }
+    for item in scanned { let (t, f, pl) = item?; preds.extend(pl); all_toks.push(t); fidxs.push(f); }
     let morphs = if !opts.enforce_reg_budget { collect_boundary_morphisms(&fidxs, &all_toks, &preds) } else { BTreeMap::new() };
+    let sums = collect_fn_summaries(&fidxs, &all_toks); let run = (profile, cfg, opts);
+    let verified = crate::common::parallel_map_indexed(&files, |ridx, p| {
+        let ps = p.display().to_string();
+        verify_rust_unit_toks(ridx, &ps, &fidxs[ridx], &all_toks[ridx], run, (&preds, &morphs, &sums)) });
     let (mut reports, mut fl_all, mut utf8_all) = (Vec::with_capacity(files.len()), Vec::new(), Vec::new());
-    for (ridx, ((p, fidx), toks)) in files.iter().zip(fidxs.iter()).zip(all_toks.iter()).enumerate() {
-        let (rep, fl, up) = verify_rust_unit_toks(ridx, &p.display().to_string(), fidx, toks, (profile, cfg, opts), (&preds, &morphs));
-        fl_all.extend(fl); utf8_all.extend(up); reports.push(rep); }
+    for (rep, fl, up) in verified { fl_all.extend(fl); utf8_all.extend(up); reports.push(rep); }
     if opts.interprocedural_reachability && (!fl_all.is_empty() || !utf8_all.is_empty()) {
         crate::callgraph::apply_interprocedural_reachability(
             crate::callgraph::CgAuditCtx { dir: Some(dir), files: &files, fidxs: &fidxs, failed_lowered: &fl_all, utf8_pending: &utf8_all, preds: &preds, morphs: &morphs, skip, skip_cfg_test: opts.skip_cfg_test, profile, cfg },
